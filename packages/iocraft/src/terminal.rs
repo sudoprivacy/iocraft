@@ -442,6 +442,10 @@ impl TerminalImpl for StdTerminal<'_> {
                     // A tail recovery cannot prove the row before a formerly
                     // oversized canvas still contains our history separator.
                     self.history_blank_anchor = false;
+                    // When the frame is taller than the rows above the tail,
+                    // its first rows are already in scrollback and every
+                    // visible row down to the tail is frame: the redraw starts
+                    // at the top of the screen, as for a start anchor.
                     let reachable = rows.min(usize::from(row));
                     if reachable > 0 {
                         self.dest
@@ -450,9 +454,6 @@ impl TerminalImpl for StdTerminal<'_> {
                     self.dest
                         .queue(cursor::MoveToColumn(0))?
                         .queue(terminal::Clear(terminal::ClearType::FromCursorDown))?;
-                    if rows > reachable {
-                        self.dest.write_all(b"[iocraft] Previous live rows moved into scrollback during resize; history retained.\r\n")?;
-                    }
                 }
                 _ => {
                     // Unknown cursor geometry must never authorize erasing

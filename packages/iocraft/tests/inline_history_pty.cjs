@@ -122,9 +122,11 @@ function historyEdge() {
   return blank;
 }
 // Rows the terminal itself scrolled away before the application could redraw
-// cannot be recalled. See the bounded-tiny scenario for the accepted case:
-// those rows stay in scrollback, and the screen holds exactly one frame.
+// cannot be recalled: those rows stay in scrollback, and the screen holds
+// exactly one frame. See resizeTo for the accepted case.
 let staleLiveRowsInScrollback = false;
+// Blank rows the fixture writes after each history line.
+const historyGap = process.env.IOCRAFT_FIXTURE_HISTORY_GAP ? 1 : 0;
 function check(label, phase, committed) {
   const text = snapshot();
   const buffer = terminal.buffer.active;
@@ -242,11 +244,22 @@ function check(label, phase, committed) {
         committed, staleLiveRows: lines.filter(line => line === 'Expanded live content').length }));
     } else if (['resize', 'rapid', 'interleaved', 'tiny', 'bounded-tiny'].includes(resize)) {
       let acknowledgment = 0;
+      // Accepted: after a height growth the frame can sit high on a
+      // scrolled screen. Narrowing re-wraps rows below it, and the terminal
+      // scrolls its viewport by those rows before the application can
+      // redraw, so the frame's first rows can be left in scrollback. Keeping
+      // the frame at the screen bottom would prevent it, but would leave
+      // blank rows between history and the frame after every growth. Until
+      // the next history line, stranded rows sit between history and frame.
+      let strandedSinceCommit = false;
       function resizeTo(cols, rows) {
         const before = geometry('before frontend resize');
         trace({ resize: [cols, rows] });
         terminal.resize(cols, rows);
         lastResize = { before, afterFrontend: geometry('after frontend resize, before child resize') };
+        if (lastResize.afterFrontend.statusRowsInScrollback.length > before.statusRowsInScrollback.length) {
+          staleLiveRowsInScrollback = strandedSinceCommit = true;
+        }
         child.resize(cols, rows);
       }
       async function acknowledge(cols, rows) {
@@ -257,8 +270,29 @@ function check(label, phase, committed) {
       }
       const matrix = [[100,40], [240,40], [60,40], [240,40], [60,18], [240,40]];
       const edge = historyEdge();
-      const checkEdge = label => assert.equal(historyEdge(), edge,
+      const checkEdge = label => strandedSinceCommit || assert.equal(historyEdge(), edge,
         `${label}: the history edge changed from ${edge} blank rows\nresize geometry: ${JSON.stringify(lastResize)}\n${snapshot()}`);
+      // A resize may move the live frame, never history: the next committed
+      // line follows the previous one exactly as the application wrote it.
+      async function commitAfterResize(label, cols) {
+        const previous = committed[committed.length - 1];
+        const line = `ResizeHistory ${committed.length - 2}`;
+        child.write('\x1b[20~'); // F9: commit one history line.
+        committed.push(line);
+        await settle(line, cols);
+        const buffer = terminal.buffer.active;
+        const text = row => buffer.getLine(row).translateToString(true);
+        let row = buffer.length - 1;
+        while (row >= 0 && text(row) !== line) row--;
+        let above = row - 1;
+        while (above >= 0 && text(above).trim() === '') above--;
+        if (!strandedSinceCommit) {
+          assert.equal(text(above), previous, `${label}: ${line} must follow ${previous}\n${snapshot()}`);
+          assert.equal(row - above - 1, historyGap,
+            `${label}: blank rows between history lines\nresize geometry: ${JSON.stringify(lastResize)}\n${snapshot()}`);
+        }
+        strandedSinceCommit = false;
+      }
       if (resize === 'rapid' || resize === 'interleaved') {
         const interval = Number(process.env.IOCRAFT_RESIZE_INTERVAL_MS || 5);
         assert(Number.isFinite(interval) && interval >= 0, 'invalid resize interval');
@@ -280,18 +314,11 @@ function check(label, phase, committed) {
         : resize === 'bounded-tiny' ? [[60,40], [40,12], [120,40], [48,40], [240,40]] : matrix) {
         resizeTo(cols, rows);
         await acknowledge(cols, rows);
-        // Accepted: after growing from 12 rows, the frame sits high on a
-        // scrolled screen. Narrowing to 48 columns re-wraps rows below it, and
-        // the terminal scrolls its viewport by those rows before the redraw,
-        // so the frame's first rows can be left in scrollback. Moving the
-        // frame to the screen bottom would prevent it, but would leave blank
-        // rows between history and the frame after every growth.
-        if (resize === 'bounded-tiny' && cols === 48) {
-          staleLiveRowsInScrollback = lastResize.afterFrontend.statusRowsInScrollback.length > 0;
-        }
         check(`resize ${cols}x${rows}`, 5, committed);
-        // Stranded frame rows then sit between history and the redraw.
-        if (!staleLiveRowsInScrollback) checkEdge(`resize ${cols}x${rows}`);
+        checkEdge(`resize ${cols}x${rows}`);
+        await commitAfterResize(`resize ${cols}x${rows}`, cols);
+        check(`history after resize ${cols}x${rows}`, 5, committed);
+        checkEdge(`history after resize ${cols}x${rows}`);
       }
     }
     else if (resize) assert.fail(`scenario ${resize} has no acceptance workflow`);
