@@ -413,9 +413,17 @@ impl TerminalImpl for StdTerminal<'_> {
                     });
                     let correction = projected.saturating_sub(retained);
                     if correction <= usize::from(row) {
-                        let top = row - correction as u16;
+                        // Move relative to the parked cursor rather than to
+                        // `row`. On Windows `row` comes from the console host,
+                        // whose model of the screen can disagree with the
+                        // terminal after a height shrink and regrowth.
+                        if correction > 0 {
+                            self.dest
+                                .queue(cursor::MoveToPreviousLine(correction as u16))?;
+                        } else {
+                            self.dest.queue(cursor::MoveToColumn(0))?;
+                        }
                         self.dest
-                            .queue(cursor::MoveTo(0, top))?
                             .queue(terminal::Clear(terminal::ClearType::FromCursorDown))?;
                         if offset > 0 {
                             // CSI E clamps on the last row; a newline creates
