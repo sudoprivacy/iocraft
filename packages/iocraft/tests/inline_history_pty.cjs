@@ -107,9 +107,38 @@ async function settle(marker, width, notBefore = 0, afterFrame = -1) {
   }
   throw new Error(`timed out waiting for ${marker}\n${snapshot()}`);
 }
+// Blank rows between history and the live frame's first row (its prose, or
+// else its status). The frame follows history directly; a resize must never
+// change this edge, which belongs to the application's own layout.
+function historyEdge() {
+  const buffer = terminal.buffer.active;
+  const line = row => buffer.getLine(row).translateToString(true);
+  let top = -1;
+  for (let row = buffer.length - 1; row >= 0; row--) if (line(row).includes('StatusMarker')) { top = row; break; }
+  assert(top >= 0, 'no live frame');
+  while (top > 0 && /^Prose\w+ ordinary words$/.test(line(top - 1))) top--;
+  let blank = 0;
+  while (top - blank - 1 >= 0 && line(top - blank - 1).trim() === '') blank++;
+  return blank;
+}
+// Rows the terminal itself scrolled away before the application could redraw
+// cannot be recalled: those rows stay in scrollback, and the screen holds
+// exactly one frame. See resizeTo for the accepted case.
+let staleLiveRowsInScrollback = false;
+// Blank rows the fixture writes after each history line.
+const historyGap = process.env.IOCRAFT_FIXTURE_HISTORY_GAP ? 1 : 0;
 function check(label, phase, committed) {
   const text = snapshot();
+  const buffer = terminal.buffer.active;
+  const screen = Array.from({ length: terminal.rows },
+    (_, row) => buffer.getLine(buffer.baseY + row)?.translateToString(true) ?? '').join('\n');
   for (const marker of ['ShellHistoryBeforeScode', 'StatusMarker', 'TodoMarker', 'FooterMarker', 'DraftSurvives']) {
+    const live = marker !== 'ShellHistoryBeforeScode';
+    if (live && staleLiveRowsInScrollback) {
+      assert.equal(screen.split(marker).length - 1, 1,
+        `${label}: ${marker} on screen\nresize geometry: ${JSON.stringify(lastResize)}\n${text}`);
+      continue;
+    }
     assert.equal(text.split(marker).length - 1, 1,
       `${label}: ${marker}\nresize geometry: ${JSON.stringify(lastResize)}\n${text}`);
   }
@@ -215,11 +244,22 @@ function check(label, phase, committed) {
         committed, staleLiveRows: lines.filter(line => line === 'Expanded live content').length }));
     } else if (['resize', 'rapid', 'interleaved', 'tiny', 'bounded-tiny'].includes(resize)) {
       let acknowledgment = 0;
+      // Accepted: after a height growth the frame can sit high on a
+      // scrolled screen. Narrowing re-wraps rows below it, and the terminal
+      // scrolls its viewport by those rows before the application can
+      // redraw, so the frame's first rows can be left in scrollback. Keeping
+      // the frame at the screen bottom would prevent it, but would leave
+      // blank rows between history and the frame after every growth. Until
+      // the next history line, stranded rows sit between history and frame.
+      let strandedSinceCommit = false;
       function resizeTo(cols, rows) {
         const before = geometry('before frontend resize');
         trace({ resize: [cols, rows] });
         terminal.resize(cols, rows);
         lastResize = { before, afterFrontend: geometry('after frontend resize, before child resize') };
+        if (lastResize.afterFrontend.statusRowsInScrollback.length > before.statusRowsInScrollback.length) {
+          staleLiveRowsInScrollback = strandedSinceCommit = true;
+        }
         child.resize(cols, rows);
       }
       async function acknowledge(cols, rows) {
@@ -229,6 +269,30 @@ function check(label, phase, committed) {
         lastResize.afterRedraw = geometry('after acknowledged redraw');
       }
       const matrix = [[100,40], [240,40], [60,40], [240,40], [60,18], [240,40]];
+      const edge = historyEdge();
+      const checkEdge = label => strandedSinceCommit || assert.equal(historyEdge(), edge,
+        `${label}: the history edge changed from ${edge} blank rows\nresize geometry: ${JSON.stringify(lastResize)}\n${snapshot()}`);
+      // A resize may move the live frame, never history: the next committed
+      // line follows the previous one exactly as the application wrote it.
+      async function commitAfterResize(label, cols) {
+        const previous = committed[committed.length - 1];
+        const line = `ResizeHistory ${committed.length - 2}`;
+        child.write('\x1b[20~'); // F9: commit one history line.
+        committed.push(line);
+        await settle(line, cols);
+        const buffer = terminal.buffer.active;
+        const text = row => buffer.getLine(row).translateToString(true);
+        let row = buffer.length - 1;
+        while (row >= 0 && text(row) !== line) row--;
+        let above = row - 1;
+        while (above >= 0 && text(above).trim() === '') above--;
+        if (!strandedSinceCommit) {
+          assert.equal(text(above), previous, `${label}: ${line} must follow ${previous}\n${snapshot()}`);
+          assert.equal(row - above - 1, historyGap,
+            `${label}: blank rows between history lines\nresize geometry: ${JSON.stringify(lastResize)}\n${snapshot()}`);
+        }
+        strandedSinceCommit = false;
+      }
       if (resize === 'rapid' || resize === 'interleaved') {
         const interval = Number(process.env.IOCRAFT_RESIZE_INTERVAL_MS || 5);
         assert(Number.isFinite(interval) && interval >= 0, 'invalid resize interval');
@@ -242,6 +306,7 @@ function check(label, phase, committed) {
         }
         await acknowledge(240, 40);
         check('rapid resize', 5, committed);
+        checkEdge('rapid resize');
       }
       // A subsequent slow round trip also detects latent corruption left by
       // a rapid round trip whose final dimensions matched its initial ones.
@@ -250,6 +315,10 @@ function check(label, phase, committed) {
         resizeTo(cols, rows);
         await acknowledge(cols, rows);
         check(`resize ${cols}x${rows}`, 5, committed);
+        checkEdge(`resize ${cols}x${rows}`);
+        await commitAfterResize(`resize ${cols}x${rows}`, cols);
+        check(`history after resize ${cols}x${rows}`, 5, committed);
+        checkEdge(`history after resize ${cols}x${rows}`);
       }
     }
     else if (resize) assert.fail(`scenario ${resize} has no acceptance workflow`);
