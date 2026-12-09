@@ -7,6 +7,181 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.7](https://github.com/ccbrown/iocraft/compare/iocraft-v0.9.6...iocraft-v0.9.7) - 2026-12-08
+
+### Added
+
+- *(render)* expose the visible component rectangle ([#354](https://github.com/ccbrown/iocraft/pull/354))
+- *(element)* measure layout without drawing ([#348](https://github.com/ccbrown/iocraft/pull/348))
+- support async terminal suspension ([#345](https://github.com/ccbrown/iocraft/pull/345))
+- expose terminal focus events ([#338](https://github.com/ccbrown/iocraft/pull/338))
+- make `SystemContext` clonable ([#343](https://github.com/ccbrown/iocraft/pull/343))
+
+### Fixed
+
+- *(render)* prevent overflow in nested component coordinates ([#349](https://github.com/ccbrown/iocraft/pull/349))
+- *(scroll-view)* preserve children across auto-scroll transitions ([#342](https://github.com/ccbrown/iocraft/pull/342))
+- *(text-input)* render large buffers through a bounded viewport ([#255](https://github.com/ccbrown/iocraft/pull/255))
+- *(canvas)* clear links when an overlay erases text ([#337](https://github.com/ccbrown/iocraft/pull/337))
+- *(scroll-view)* route wheel events to the view under the pointer ([#324](https://github.com/ccbrown/iocraft/pull/324))
+- *(hooks)* wake async handlers outside the task queue lock ([#335](https://github.com/ccbrown/iocraft/pull/335))
+- *(mixed-text)* align wrapped lines after trimming spaces ([#334](https://github.com/ccbrown/iocraft/pull/334))
+- *(canvas)* omit wide characters cut by a text crop ([#331](https://github.com/ccbrown/iocraft/pull/331))
+- *(terminal)* wake event subscribers outside the queue lock ([#333](https://github.com/ccbrown/iocraft/pull/333))
+- *(scroll-view)* scroll relative to the visible tail ([#323](https://github.com/ccbrown/iocraft/pull/323))
+- *(checkbox)* keep the label when reusing the element ([#330](https://github.com/ccbrown/iocraft/pull/330))
+- *(scroll-view)* keep static children across redraws ([#326](https://github.com/ccbrown/iocraft/pull/326))
+- *(button)* do not activate on keyboard shortcuts ([#322](https://github.com/ccbrown/iocraft/pull/322))
+- *(canvas)* keep text styles when NO_COLOR is set ([#320](https://github.com/ccbrown/iocraft/pull/320))
+
+### Other
+
+- *(scroll-view)* skip redundant writes for clamped input ([#352](https://github.com/ccbrown/iocraft/pull/352))
+- *(hooks)* skip duplicate terminal sizes ([#351](https://github.com/ccbrown/iocraft/pull/351))
+- clippy warning cleanup ([#344](https://github.com/ccbrown/iocraft/pull/344))
+- avoid invalidating unchanged layouts ([#339](https://github.com/ccbrown/iocraft/pull/339))
+- add Criterion rendering benchmarks ([#340](https://github.com/ccbrown/iocraft/pull/340))
+- *(backend)* show how to replace crossterm ([#336](https://github.com/ccbrown/iocraft/pull/336))
+
+## [0.9.6](https://github.com/ccbrown/iocraft/compare/iocraft-v0.9.5...iocraft-v0.9.6) - 2026-11-24
+
+### Added
+
+- allow event handlers to return values ([#316](https://github.com/ccbrown/iocraft/pull/316))
+
+### Fixed
+
+- render loop input waker ([#328](https://github.com/ccbrown/iocraft/pull/328))
+- *(text-input)* leave system shortcut keys out of the value ([#325](https://github.com/ccbrown/iocraft/pull/325))
+
+### Other
+
+- *(mixed-text)* avoid copying spans without ANSI escapes ([#319](https://github.com/ccbrown/iocraft/pull/319))
+
+## [0.9.5](https://github.com/ccbrown/iocraft/compare/iocraft-v0.9.4...iocraft-v0.9.5) - 2026-11-09
+
+### Fixed
+
+- restore pre-0.2.5 prop initialization behavior ([#314](https://github.com/ccbrown/iocraft/pull/314))
+
+### Other
+
+- This release resolves a breaking change that was unintentionally introduced in 0.2.5 ([#313](https://github.com/ccbrown/iocraft/issues/313)). Prop structs that have no required fields now once again require `Default` to be implemented, and will see field values using that implementation. If you encounter a compile error due to this change, simply derive `Default` on your struct to fix it.
+
+## [0.9.4](https://github.com/ccbrown/iocraft/compare/iocraft-v0.9.3...iocraft-v0.9.4) - 2026-11-02
+
+### Added
+
+- allow non-Clone handler payloads ([#297](https://github.com/ccbrown/iocraft/pull/297))
+
+### Fixed
+
+- input poll ([#311](https://github.com/ccbrown/iocraft/pull/311))
+- *(text-input)* preserve graphemes and wrapped-row boundaries ([#267](https://github.com/ccbrown/iocraft/pull/267))
+- keep fullscreen diffs from writing below a shrunken terminal ([#310](https://github.com/ccbrown/iocraft/pull/310))
+- keep Canvas clipping, extracted text and link targets safe ([#293](https://github.com/ccbrown/iocraft/pull/293))
+- keep large layout dimensions intact when clipping children ([#277](https://github.com/ccbrown/iocraft/pull/277))
+- *(scroll-view)* clamp extreme relative scrolls ([#308](https://github.com/ccbrown/iocraft/pull/308))
+- keep local mouse coordinates out of i16 arithmetic ([#275](https://github.com/ccbrown/iocraft/pull/275))
+- *(text-input)* restore auto-grow layout after toggling it back on ([#266](https://github.com/ccbrown/iocraft/pull/266))
+- *(hooks)* poll async handlers outside the queue lock ([#263](https://github.com/ccbrown/iocraft/pull/263))
+- release setter locks before dropping replaced values ([#299](https://github.com/ccbrown/iocraft/pull/299))
+- let output callbacks log without deadlocking ([#279](https://github.com/ccbrown/iocraft/pull/279))
+- Ignore local mouse events outside ancestor clipping ([#276](https://github.com/ccbrown/iocraft/pull/276))
+- *(canvas)* clear bold and faint when switching text weight ([#259](https://github.com/ccbrown/iocraft/pull/259))
+- keep leading blank rows when wrapping Text ([#271](https://github.com/ccbrown/iocraft/pull/271))
+- keep secondary clicks from activating buttons ([#295](https://github.com/ccbrown/iocraft/pull/295))
+- *(text)* keep grapheme clusters intact when painting and wrapping ([#264](https://github.com/ccbrown/iocraft/pull/264))
+- report errors when a frame fails to finish ([#281](https://github.com/ccbrown/iocraft/pull/281))
+- alignment with leading Unicode whitespace ([#270](https://github.com/ccbrown/iocraft/pull/270))
+- *(hooks)* cancel async tasks even when their handler is retained ([#256](https://github.com/ccbrown/iocraft/pull/256))
+- *(text-input)* clamp requested cursors to UTF-8 boundaries ([#252](https://github.com/ccbrown/iocraft/pull/252))
+- *(canvas)* skip continuation cells when extracting wide text ([#249](https://github.com/ccbrown/iocraft/pull/249))
+
+### Other
+
+- clean up ai comments and add guidance ([#306](https://github.com/ccbrown/iocraft/pull/306))
+- reuse Text measurement across style-only redraws ([#287](https://github.com/ccbrown/iocraft/pull/287))
+- Release the state write borrow before waking its consumer ([#294](https://github.com/ccbrown/iocraft/pull/294))
+
+## [0.9.3](https://github.com/ccbrown/iocraft/compare/iocraft-v0.9.2...iocraft-v0.9.3) - 2026-10-14
+
+### Fixed
+
+- partial overwrites of wide characters in canvas ([#246](https://github.com/ccbrown/iocraft/pull/246))
+
+## [0.9.2](https://github.com/ccbrown/iocraft/compare/iocraft-v0.9.1...iocraft-v0.9.2) - 2026-10-09
+
+### Added
+
+- add serde support for types ported from crossterm ([#235](https://github.com/ccbrown/iocraft/pull/235))
+- support required component properties ([#228](https://github.com/ccbrown/iocraft/pull/228))
+
+### Fixed
+
+- *(canvas)* clip complete character groups at original coordinates ([#241](https://github.com/ccbrown/iocraft/pull/241))
+- *(canvas)* emit a blank base for zero-width character groups ([#242](https://github.com/ccbrown/iocraft/pull/242))
+- *(text-input)* normalize single-line bracketed paste ([#243](https://github.com/ccbrown/iocraft/pull/243))
+- *(button)* reject extra children instead of dropping them ([#236](https://github.com/ccbrown/iocraft/pull/236))
+- *(text_input)* don't drop AltGr characters on Windows ([#233](https://github.com/ccbrown/iocraft/pull/233))
+
+### Other
+
+- cover merged Hooks, VS16 and paste regressions ([#244](https://github.com/ccbrown/iocraft/pull/244))
+- Bracketed paste ([#231](https://github.com/ccbrown/iocraft/pull/231))
+- clean up / add missing notes to changelog
+
+### Added
+
+- *(terminal)* support opt-in bracketed paste events in raw mode.
+- add optional `serde` feature implementing `Serialize`/`Deserialize` for `Color`, `KeyCode`, `MediaKeyCode`, `ModifierKeyCode`, `KeyModifiers`, `KeyEventKind`, `MouseButton`, and `MouseEventKind`, using the same representation as crossterm's `serde` feature.
+
+### Fixed
+
+- `Button` now rejects multiple children with an explanatory panic instead of silently dropping all but the first child. Wrap multiple elements in a `View` to choose their layout.
+
+## [0.9.1](https://github.com/ccbrown/iocraft/compare/iocraft-v0.9.0...iocraft-v0.9.1) - 2026-09-04
+
+### Other
+
+- fix warnings and merge conflict
+
+## [0.9.0](https://github.com/ccbrown/iocraft/compare/iocraft-v0.8.5...iocraft-v0.9.0) - 2026-09-04
+
+### Added
+
+- *(iocraft)* add checkbox component ([#229](https://github.com/ccbrown/iocraft/pull/229))
+
+### Changed
+
+- *(terminal)* [**breaking**] add TerminalBackend trait, decouple from crossterm ([#210](https://github.com/ccbrown/iocraft/pull/210))
+- `Color`, `KeyCode`, `KeyModifiers`, `KeyEventKind`, `MouseEventKind`, and `MouseButton` are now iocraft-owned types (in `crate::color`/`crate::event`) re-exported from the crate root, rather than re-exports of the crossterm types. `From` conversions to/from the crossterm equivalents are provided when the `crossterm` feature is enabled. Code that fed these directly into crossterm APIs now needs an explicit `.into()`.
+- `ElementExt::write_to_raw_fd` has been renamed to `write_to_fd` and now takes `F: AsFd` instead of `F: AsRawFd`.
+
+### Removed
+
+- `KeyEventState` is no longer re-exported. iocraft's `KeyEvent` never carried a `state` field, so the type was unused; import it from `crossterm` directly if needed.
+
+## [0.8.5](https://github.com/ccbrown/iocraft/compare/iocraft-v0.8.4...iocraft-v0.8.5) - 2026-08-13
+
+### Added
+
+- add auto_grow prop to TextInput for content-driven height ([#225](https://github.com/ccbrown/iocraft/pull/225))
+- *(iocraft)* support OSC 8 hyperlinks in the canvas ([#216](https://github.com/ccbrown/iocraft/pull/216))
+
+### Fixed
+
+- check should_exit after select in terminal_render_loop ([#226](https://github.com/ccbrown/iocraft/pull/226))
+- set max width to enable full width layout ([#223](https://github.com/ccbrown/iocraft/pull/223))
+- don't consider empty rows equal to non-existent rows ([#222](https://github.com/ccbrown/iocraft/pull/222))
+- *(scroll-view)* preserve auto-scroll state on no-op input ([#220](https://github.com/ccbrown/iocraft/pull/220))
+- propagate terminal input errors ([#218](https://github.com/ccbrown/iocraft/pull/218))
+- *(iocraft)* correct CSI final byte class and strip DCS/APC/PM sequences ([#214](https://github.com/ccbrown/iocraft/pull/214))
+
+### Other
+
+- Implement Hyperlinks in Text and MixedText ([#224](https://github.com/ccbrown/iocraft/pull/224))
+
 ## [0.8.4](https://github.com/ccbrown/iocraft/compare/iocraft-v0.8.3...iocraft-v0.8.4) - 2026-07-13
 
 ### Added

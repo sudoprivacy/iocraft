@@ -1,4 +1,4 @@
-use crate::{ComponentDrawer, ComponentUpdater, ContextStack};
+use crate::{ComponentDrawer, ComponentUpdater, ContextStack, SystemContext};
 use core::{
     any::Any,
     pin::Pin,
@@ -89,15 +89,24 @@ pub struct Hooks<'a, 'b: 'a> {
     hooks: &'a mut Vec<Box<dyn AnyHook>>,
     first_update: bool,
     hook_index: usize,
+    terminal_size: Option<(u16, u16)>,
+    system_context: &'a SystemContext,
     pub(crate) context_stack: Option<&'a ContextStack<'b>>,
 }
 
 impl<'a> Hooks<'a, '_> {
-    pub(crate) fn new(hooks: &'a mut Vec<Box<dyn AnyHook>>, first_update: bool) -> Self {
+    pub(crate) fn new(
+        hooks: &'a mut Vec<Box<dyn AnyHook>>,
+        first_update: bool,
+        terminal_size: Option<(u16, u16)>,
+        system_context: &'a SystemContext,
+    ) -> Self {
         Self {
             hooks,
             first_update,
             hook_index: 0,
+            terminal_size,
+            system_context,
             context_stack: None,
         }
     }
@@ -111,8 +120,20 @@ impl<'a> Hooks<'a, '_> {
             hooks: self.hooks,
             first_update: self.first_update,
             hook_index: self.hook_index,
+            terminal_size: self.terminal_size,
+            system_context: self.system_context,
             context_stack: Some(context_stack),
         }
+    }
+
+    pub(crate) fn terminal_size(&self) -> Option<(u16, u16)> {
+        self.terminal_size
+    }
+
+    /// Unlike the [`SystemContext`] in the context stack, this is available to low level
+    /// components and while the context is mutably borrowed.
+    pub(crate) fn system_context(&self) -> &SystemContext {
+        self.system_context
     }
 
     /// If this is the component's first render, this function adds a new hook to the component and

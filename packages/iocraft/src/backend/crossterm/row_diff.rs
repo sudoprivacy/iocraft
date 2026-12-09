@@ -2,7 +2,7 @@
 //! Insert/delete operations affect only live rows; finalized history is untouched.
 
 use crate::canvas::Canvas;
-use crossterm::{cursor, QueueableCommand};
+use ::crossterm::{cursor, QueueableCommand};
 use std::io::{self, Write};
 
 pub(super) enum RowShift {

@@ -99,7 +99,7 @@ fn Fixture(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut acknowledgment = hooks.use_state(|| 0_u32);
     let mut observed_queue = hooks.use_ref_default::<bool>();
     let mut confirmed = hooks.use_state(|| 0_u32);
-    let mut system = hooks.use_context_mut::<SystemContext>();
+    let system = hooks.use_context::<SystemContext>();
     hooks.use_terminal_events(move |event| {
         trace_input_event(&event, width, height);
         if let TerminalEvent::Key(KeyEvent {
@@ -134,7 +134,7 @@ fn Fixture(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             value: String::new(),
             cursor_offset: 0,
         }),
-        TerminalEvent::Paste(text) => Some(TextInputEdit {
+        TerminalEvent::BracketedPaste(text) => Some(TextInputEdit {
             value: format!("{}[{}]{}", &current[..cursor], text, &current[cursor..]),
             cursor_offset: cursor + text.len() + 2,
         }),
@@ -160,5 +160,5 @@ fn Fixture(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 }
 
 fn main() {
-    smol::block_on(element!(Fixture).render_loop()).unwrap();
+    smol::block_on(element!(Fixture).render_loop().enable_bracketed_paste()).unwrap();
 }

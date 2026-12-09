@@ -25,6 +25,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo test -p iocraft --all-features
       - run: cargo clippy -p iocraft --all-features -- -D warnings
+      # Custom backends can omit crossterm entirely.
+      - run: cargo clippy -p iocraft --no-default-features --all-targets -- -D warnings
+      - run: cargo test -p iocraft --no-default-features
       - run: cargo doc -p iocraft --all-features --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
