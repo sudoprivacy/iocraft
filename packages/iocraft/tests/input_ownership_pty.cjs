@@ -146,7 +146,7 @@ async function stop() {
       child.write('\x1b[17~');
       await waitFor('BatchAck:2');
       const observed = fs.readFileSync(env.IOCRAFT_INPUT_EVENT_TRACE, 'utf8');
-      assert(observed.includes('callback=100x30 physical=Some((100, 30)) event=Paste("QueuedPaste")'),
+      assert(observed.includes('callback=100x30 physical=Some((100, 30)) event=BracketedPaste("QueuedPaste")'),
         'the queued paste must reach the restored callback');
       const expected = visible ? 'Draft[QueuedPaste]HeadTail' : seed;
       assertDraft(expected, `${mode}: queued paste admitted to wrong frame`);
