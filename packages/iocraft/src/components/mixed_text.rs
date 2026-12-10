@@ -154,7 +154,33 @@ struct PaintedRows {
 
 struct TextSegment {
     index: usize,
-    bytes: Range<usize>,
+    text: SpanText,
+}
+
+/// A span's text: a range of its content's text, or (rarely) its own copy
+/// when a grapheme cluster continues across contents and is drawn whole with
+/// the content it starts in.
+enum SpanText {
+    Bytes(Range<usize>),
+    Owned(Box<str>),
+}
+
+impl SpanText {
+    fn new(content: &str, span: &str) -> Self {
+        let offset = (span.as_ptr() as usize).wrapping_sub(content.as_ptr() as usize);
+        if offset <= content.len() && span.len() <= content.len() - offset {
+            Self::Bytes(offset..offset + span.len())
+        } else {
+            Self::Owned(span.into())
+        }
+    }
+
+    fn get<'a>(&'a self, content: &'a str) -> &'a str {
+        match self {
+            Self::Bytes(bytes) => &content[bytes.clone()],
+            Self::Owned(text) => text,
+        }
+    }
 }
 
 struct TextLine {
@@ -178,31 +204,33 @@ impl TextLayout {
             TextWrap::NoWrap => usize::MAX,
         });
         let mut x_offset = isize::MAX;
+        let mut buffer = String::new();
         let lines = lines
             .into_iter()
             .map(|mut line| {
-                // Alignment precedes trailing-space trimming in the original painter.
-                let padding = Text::alignment_padding(line.width, align, width);
-                x_offset = x_offset.min(padding);
+                // A span's own background is painted to its last cell, so its
+                // trailing spaces stay; otherwise they are trimmed when wrapping.
                 let painted_tail = line
                     .segments
                     .iter()
                     .rfind(|segment| !segment.text.is_empty())
                     .is_some_and(|segment| contents[segment.index].background_color.is_some());
                 if wrap == TextWrap::Wrap && !painted_tail {
-                    line.trim_end();
+                    line.trim_end(&mut buffer);
                 }
-                TextLine {
-                    padding,
-                    segments: line
-                        .segments
-                        .into_iter()
-                        .map(|segment| TextSegment {
-                            index: segment.index,
-                            bytes: segment.offset..segment.offset + segment.text.len(),
-                        })
-                        .collect(),
+                // Align what remains after trimming.
+                let padding = Text::alignment_padding(line.width, align, width);
+                x_offset = x_offset.min(padding);
+                let mut segments = Vec::new();
+                if line.segments.iter().any(|segment| !segment.text.is_empty()) {
+                    line.for_each_grapheme_span(&mut buffer, |text, index| {
+                        segments.push(TextSegment {
+                            index,
+                            text: SpanText::new(&contents[index].text, text),
+                        });
+                    });
                 }
+                TextLine { padding, segments }
             })
             .collect();
         Self {
@@ -311,7 +339,7 @@ impl Component for MixedText {
             let mut segments = line.segments.iter().peekable();
             while let Some(segment) = segments.next() {
                 let content = &self.contents[segment.index];
-                let text = &content.text[segment.bytes.clone()];
+                let text = segment.text.get(&content.text);
                 let style = CanvasTextStyle {
                     color: content.color,
                     weight: content.weight,
@@ -549,6 +577,104 @@ mod tests {
         canvas.write_ansi(&mut bytes).unwrap();
         let ansi = String::from_utf8(bytes).unwrap();
         assert!(ansi.contains("\x1b[9mdone\x1b[0m"), "{ansi:?}");
+    }
+
+    #[test]
+    fn test_trimmed_blank_rows_render_in_place() {
+        for content in ["a\n\nb", "a\n \nb"] {
+            let canvas = element! {
+                View(width: 4) {
+                    MixedText(contents: vec![MixedTextContent::new(content)])
+                }
+            }
+            .render(None);
+            assert_eq!(canvas.to_string(), "a\n\nb\n", "{content:?}");
+        }
+    }
+
+    #[test]
+    fn aligns_wrapped_text_after_trimming_trailing_spaces() {
+        let actual = element! {
+            View(width: 6, flex_direction: FlexDirection::Column) {
+                MixedText(align: TextAlign::Right, contents: vec![
+                    MixedTextContent::new("a"),
+                    MixedTextContent::new("  \nb").weight(Weight::Bold),
+                ])
+            }
+        }
+        .to_string();
+        assert_eq!(actual, "     a\n     b\n");
+    }
+
+    #[test]
+    fn test_wrapping_preserves_styled_graphemes_and_following_text() {
+        for (width, expected, final_row) in [(1, "a\n \u{301}\nb\n", 2), (2, "a \u{301}\nb\n", 1)] {
+            let canvas = element! {
+                View(width: width) {
+                    MixedText(contents: vec![
+                        MixedTextContent::new("a ").color(Color::Red),
+                        MixedTextContent::new("\u{301}b").color(Color::Blue),
+                    ])
+                }
+            }
+            .render(None);
+            assert_eq!(canvas.to_string(), expected, "width {width}");
+            assert_eq!(
+                canvas.cell(0, 0).unwrap().text_style().unwrap().color,
+                Some(Color::Red),
+            );
+            assert_eq!(
+                canvas
+                    .cell(0, final_row)
+                    .unwrap()
+                    .text_style()
+                    .unwrap()
+                    .color,
+                Some(Color::Blue),
+            );
+        }
+    }
+
+    #[test]
+    fn test_aligned_wrapping_keeps_leading_space_graphemes_whole() {
+        for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
+            let canvas = element! {
+                View(width: 1) {
+                    MixedText(align: align, contents: vec![
+                        MixedTextContent::new("a "),
+                        MixedTextContent::new("\u{301}b"),
+                    ])
+                }
+            }
+            .render(None);
+            assert_eq!(canvas.to_string(), "a\n \u{301}\nb\n", "{align:?}");
+        }
+    }
+
+    #[test]
+    fn test_split_zwj_preserves_following_text_and_styles() {
+        for wrap in [TextWrap::Wrap, TextWrap::NoWrap] {
+            let canvas = element! {
+                View(width: 3) {
+                    MixedText(wrap: wrap, contents: vec![
+                        MixedTextContent::new("👩").color(Color::Red),
+                        MixedTextContent::new("\u{200d}💻b").color(Color::Blue),
+                    ])
+                }
+            }
+            .render(None);
+            assert_eq!(canvas.to_string(), "👩‍💻b\n");
+            assert_eq!(canvas.cell(0, 0).unwrap().text(), Some("👩‍💻"));
+            assert_eq!(
+                canvas.cell(0, 0).unwrap().text_style().unwrap().color,
+                Some(Color::Red),
+            );
+            assert_eq!(canvas.cell(2, 0).unwrap().text(), Some("b"));
+            assert_eq!(
+                canvas.cell(2, 0).unwrap().text_style().unwrap().color,
+                Some(Color::Blue),
+            );
+        }
     }
 
     #[test]

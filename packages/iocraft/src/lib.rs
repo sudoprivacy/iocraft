@@ -103,10 +103,13 @@
 // Those types will remain in their modules for the public API.
 
 mod any_key;
+pub mod backend;
 mod canvas;
+mod color;
 mod component;
 mod context;
 mod element;
+mod event;
 mod handler;
 mod hook;
 mod input_frame;
@@ -121,6 +124,7 @@ pub(crate) mod unicode_linebreak;
 pub mod width;
 
 mod flattened_exports {
+    pub use crate::backend::*;
     pub use crate::canvas::*;
     pub use crate::component::*;
     pub use crate::context::*;
@@ -145,9 +149,13 @@ pub use flattened_exports::*;
 /// `taffy` dependency to your `Cargo.toml`.
 pub use taffy;
 
+/// Query the cursor position with a deadline, without consuming input meant
+/// for the render loop.
+#[cfg(feature = "crossterm")]
 pub use crossterm::cursor::position_within as query_cursor_position;
 /// Query terminal colors before starting the render loop, retaining keyboard
 /// input in the same event queue used by the loop.
+#[cfg(feature = "crossterm")]
 pub use crossterm::terminal::default_colors as query_terminal_colors;
 
 /// Components for crafting your UI.

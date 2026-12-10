@@ -1,6 +1,6 @@
 use crate::{
     canvas::{Canvas, CanvasSubviewMut},
-    component::{ComponentHelperExt, Components, InstantiatedComponent},
+    component::{Components, InstantiatedComponent},
     context::{Context, ContextStack, SystemContext},
     element::ElementExt,
     multimap::AppendOnlyMultimap,
@@ -14,7 +14,7 @@ use core::{
     task::{self, Poll},
 };
 use futures::{
-    future::{select, Either, FutureExt, LocalBoxFuture},
+    future::{poll_fn, select, Either, FutureExt, LocalBoxFuture},
     stream::{Stream, StreamExt},
 };
 use std::io;
@@ -23,31 +23,17 @@ use taffy::{
     TaffyTree, TraversePartialTree,
 };
 
-// Taffy invalidates ancestor caches even when assigned the same style or
-// children. Preserve those caches until an actual layout dependency changes.
-fn set_style_if_changed(engine: &mut LayoutEngine, node: NodeId, style: Style) {
-    if engine.style(node).expect("the layout node exists") != &style {
-        engine
-            .set_style(node, style)
-            .expect("the layout node exists");
-    }
-}
-
-fn set_children_if_changed(engine: &mut LayoutEngine, node: NodeId, children: &[NodeId]) {
-    if !engine.child_ids(node).eq(children.iter().copied())
-        || children
-            .iter()
-            .any(|child| engine.parent(*child) != Some(node))
-    {
-        engine
-            .set_children(node, children)
-            .expect("the layout node exists");
-    }
-}
-
 pub(crate) struct UpdateContext<'a, 'w> {
     terminal: Option<&'a mut Terminal<'w>>,
+    system_context: &'a SystemContext,
     layout_engine: &'a mut LayoutEngine,
+    did_clear_terminal_output: bool,
+}
+
+impl<'a> UpdateContext<'a, '_> {
+    pub fn system_context(&self) -> &'a SystemContext {
+        self.system_context
+    }
 }
 
 /// Provides information and operations that low level component implementations may need to
@@ -85,26 +71,22 @@ impl<'a, 'b, 'c, 'w> ComponentUpdater<'a, 'b, 'c, 'w> {
         self.context.terminal.as_mut().and_then(|t| t.events().ok())
     }
 
-    /// Returns whether the terminal is in raw mode.
-    pub fn is_terminal_raw_mode_enabled(&self) -> bool {
-        self.context
-            .terminal
-            .as_ref()
-            .map(|t| t.is_raw_mode_enabled())
-            .unwrap_or(false)
-    }
-
     /// Removes the currently rendered output from the terminal, e.g. to allow for the printing of
     /// output above the component.
     pub fn clear_terminal_output(&mut self) {
-        if let Some(terminal) = self.context.terminal.as_mut() {
-            terminal.clear_canvas().unwrap();
+        if !self.context.did_clear_terminal_output {
+            if let Some(terminal) = self.context.terminal.as_mut() {
+                terminal.clear_canvas().unwrap();
+            }
+            self.context.did_clear_terminal_output = true;
         }
     }
 
-    /// Returns a mutable reference to the terminal, if we're in a terminal render loop.
-    pub(crate) fn terminal_mut(&mut self) -> Option<&mut Terminal<'w>> {
-        self.context.terminal.as_deref_mut()
+    pub(crate) fn terminal_size(&self) -> Option<(u16, u16)> {
+        self.context
+            .terminal
+            .as_ref()
+            .and_then(|terminal| terminal.size())
     }
 
     #[doc(hidden)]
@@ -124,6 +106,15 @@ impl<'a, 'b, 'c, 'w> ComponentUpdater<'a, 'b, 'c, 'w> {
 
     /// Sets the layout style of the current component.
     pub fn set_layout_style(&mut self, layout_style: taffy::style::Style) {
+        self.context
+            .layout_engine
+            .set_style(self.node_id, layout_style)
+            .expect("we should be able to set the style");
+    }
+
+    /// Sets the layout style when it differs from the current style.
+    /// An unchanged style leaves the cached layout intact.
+    pub fn set_layout_style_if_changed(&mut self, layout_style: taffy::style::Style) {
         set_style_if_changed(self.context.layout_engine, self.node_id, layout_style);
     }
 
@@ -220,6 +211,15 @@ impl<'a, 'b, 'c, 'w> ComponentUpdater<'a, 'b, 'c, 'w> {
                 );
 
                 for component in self.children.components.iter() {
+                    // XXX: `remove` detaches the node from its parent without marking the parent
+                    // dirty. That parent belongs to an ancestor when this component is
+                    // transparent, so the ancestor won't see a changed child list either.
+                    if let Some(parent) = self.context.layout_engine.parent(component.node_id()) {
+                        self.context
+                            .layout_engine
+                            .mark_dirty(parent)
+                            .expect("we should be able to mark the node as dirty");
+                    }
                     self.context
                         .layout_engine
                         .remove(component.node_id())
@@ -239,9 +239,9 @@ struct DrawContext<'a> {
 /// utilize during the draw phase.
 pub struct ComponentDrawer<'a> {
     node_id: NodeId,
-    node_position: Point<i16>,
-    node_size: Size<u16>,
-    clip_rect: Rect<u16>,
+    node_position: Point<i64>,
+    node_size: Size<i64>,
+    clip_rect: Rect<i64>,
     context: DrawContext<'a>,
 }
 
@@ -263,26 +263,52 @@ impl ComponentDrawer<'_> {
             .expect("we should be able to get the style")
     }
 
-    /// Gets the size of the component.
+    /// Gets the size of the component, clamped to `u16::MAX` on each axis.
     pub fn size(&self) -> Size<u16> {
         self.node_size
+            .map(|size| size.clamp(0, i64::from(u16::MAX)) as u16)
     }
 
     /// Gets the position of the component relative to the top left of the canvas.
+    /// Coordinates outside the range of `i16` are clamped.
     pub fn canvas_position(&self) -> Point<i16> {
         self.node_position
+            .map(|position| position.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16)
+    }
+
+    /// Returns the component's layout bounds clipped to the canvas and its ancestors' clips.
+    /// Coordinates are relative to the component's top-left corner. The right and bottom edges
+    /// are exclusive, and edges beyond `isize::MAX` are clamped.
+    /// An empty result has all four edges set to zero.
+    pub fn visible_rect(&self) -> Rect<isize> {
+        let (position, size, clip) = self.geometry();
+        let local_edge = |edge: i64, origin, size| {
+            edge.saturating_sub(origin)
+                .min(size)
+                .clamp(0, isize::MAX as i64) as isize
+        };
+        let rect = Rect {
+            left: local_edge(clip.left, position.x, size.width),
+            right: local_edge(clip.right, position.x, size.width),
+            top: local_edge(clip.top, position.y, size.height),
+            bottom: local_edge(clip.bottom, position.y, size.height),
+        };
+        if rect.left < rect.right && rect.top < rect.bottom {
+            rect
+        } else {
+            Rect::default()
+        }
+    }
+
+    pub(crate) fn geometry(&self) -> (Point<i64>, Size<i64>, Rect<i64>) {
+        (self.node_position, self.node_size, self.clip_rect)
     }
 
     /// Gets the region of the canvas that the component should be drawn to.
     pub fn canvas(&mut self) -> CanvasSubviewMut<'_> {
-        self.context.canvas.subview_mut(
-            self.node_position.x as _,
-            self.node_position.y as _,
-            self.clip_rect.left as _,
-            self.clip_rect.top as _,
-            self.clip_rect.right.saturating_sub(self.clip_rect.left) as _,
-            self.clip_rect.bottom.saturating_sub(self.clip_rect.top) as _,
-        )
+        self.context
+            .canvas
+            .subview_mut_with_clip(self.node_position, self.clip_rect)
     }
 
     /// Prepares to begin drawing a node by moving to the node's position and invoking the given
@@ -297,13 +323,16 @@ impl ComponentDrawer<'_> {
         self.node_id = node_id;
         let layout = self.layout();
         self.node_position = Point {
-            x: self.node_position.x + layout.location.x as i16,
-            y: self.node_position.y + layout.location.y as i16,
+            x: self
+                .node_position
+                .x
+                .saturating_add(layout.location.x as i64),
+            y: self
+                .node_position
+                .y
+                .saturating_add(layout.location.y as i64),
         };
-        self.node_size = Size {
-            width: layout.size.width as u16,
-            height: layout.size.height as u16,
-        };
+        self.node_size = layout.size.map(|size| size as i64);
         f(self);
         self.node_id = old_node_id;
         self.node_position = old_node_position;
@@ -325,24 +354,28 @@ impl ComponentDrawer<'_> {
         let old_clip_rect = self.clip_rect;
         let layout = self.layout();
         if overflow.x != Overflow::Visible {
+            let x = self.node_position.x;
+            let width = self
+                .node_size
+                .width
+                .saturating_sub(layout.border.right as i64);
             self.clip_rect.left = self
                 .clip_rect
                 .left
-                .max((self.node_position.x + layout.border.left as i16).max(0) as u16);
-            self.clip_rect.right = self.clip_rect.right.min(
-                (self.node_position.x + self.node_size.width as i16 - layout.border.right as i16)
-                    .max(0) as u16,
-            );
+                .max(x.saturating_add(layout.border.left as i64));
+            self.clip_rect.right = self.clip_rect.right.min(x.saturating_add(width));
         }
         if overflow.y != Overflow::Visible {
+            let y = self.node_position.y;
+            let height = self
+                .node_size
+                .height
+                .saturating_sub(layout.border.bottom as i64);
             self.clip_rect.top = self
                 .clip_rect
                 .top
-                .max((self.node_position.y + layout.border.top as i16).max(0) as u16);
-            self.clip_rect.bottom = self.clip_rect.bottom.min(
-                (self.node_position.y + self.node_size.height as i16 - layout.border.bottom as i16)
-                    .max(0) as u16,
-            );
+                .max(y.saturating_add(layout.border.top as i64));
+            self.clip_rect.bottom = self.clip_rect.bottom.min(y.saturating_add(height));
         }
         f(self);
         self.clip_rect = old_clip_rect;
@@ -361,6 +394,38 @@ pub(crate) struct LayoutEngineNodeContext {
 
 pub(crate) type LayoutEngine = TaffyTree<LayoutEngineNodeContext>;
 
+// Taffy marks nodes dirty on every `set_style` and `set_children` call, even when nothing
+// changed, which forces their layouts (and their ancestors') to be recomputed.
+fn set_style_if_changed(layout_engine: &mut LayoutEngine, node_id: NodeId, style: Style) {
+    if layout_engine
+        .style(node_id)
+        .is_ok_and(|current| *current == style)
+    {
+        return;
+    }
+    layout_engine
+        .set_style(node_id, style)
+        .expect("we should be able to set the style");
+}
+
+fn set_children_if_changed(layout_engine: &mut LayoutEngine, node_id: NodeId, children: &[NodeId]) {
+    // Moving a child out of a transparent component's parent can clear its parent link
+    // after it has been attached to the component's own node.
+    if layout_engine.child_count(node_id) == children.len()
+        && layout_engine
+            .child_ids(node_id)
+            .zip(children.iter().copied())
+            .all(|(current, child)| {
+                current == child && layout_engine.parent(child) == Some(node_id)
+            })
+    {
+        return;
+    }
+    layout_engine
+        .set_children(node_id, children)
+        .expect("we should be able to set the children");
+}
+
 struct Tree<'a> {
     layout_engine: LayoutEngine,
     wrapper_node_id: NodeId,
@@ -369,8 +434,15 @@ struct Tree<'a> {
     system_context: SystemContext,
 }
 
+struct RenderOutput {
+    canvas: Canvas,
+    did_clear_terminal_output: bool,
+}
+
 impl<'a> Tree<'a> {
-    fn new(mut props: AnyProps<'a>, helper: Box<dyn ComponentHelperExt>) -> Self {
+    fn new(element: &'a mut impl ElementExt) -> Self {
+        let helper = element.helper();
+        let mut props = element.props_mut();
         let mut layout_engine = TaffyTree::new();
         let root_node_id = layout_engine
             .new_leaf_with_context(Style::default(), LayoutEngineNodeContext::default())
@@ -387,41 +459,42 @@ impl<'a> Tree<'a> {
         }
     }
 
-    fn render(
+    fn update(
         &mut self,
         max_width: Option<usize>,
         mut terminal: Option<&mut Terminal<'_>>,
-    ) -> Canvas {
-        let terminal_size =
-            crate::context::TerminalSizeSnapshot(terminal.as_ref().and_then(|term| term.size()));
+    ) -> bool {
         let input_frame = terminal
             .as_mut()
             .map(|term| term.begin_input_frame())
             .unwrap_or_default();
         let mut wrapper_child_node_ids = vec![self.root_component.node_id()];
-        {
+        let did_clear_terminal_output = {
+            // The context stack mutably borrows the tree's context, so components are given a
+            // separate handle to it as well.
+            let system_context = self.system_context.clone();
             let mut context = UpdateContext {
-                terminal: terminal.as_deref_mut(),
+                terminal,
+                system_context: &system_context,
                 layout_engine: &mut self.layout_engine,
+                did_clear_terminal_output: false,
             };
             let mut component_context_stack = ContextStack::root(&mut self.system_context);
+            // Input callbacks are valid only for the frame laid out at the
+            // geometry this pass sampled.
             component_context_stack.with_context(
-                Some(crate::Context::from_ref(&terminal_size)),
+                Some(crate::Context::from_ref(&input_frame)),
                 |component_context_stack| {
-                    component_context_stack.with_context(
-                        Some(crate::Context::from_ref(&input_frame)),
-                        |component_context_stack| {
-                            self.root_component.update(
-                                &mut context,
-                                &mut wrapper_child_node_ids,
-                                component_context_stack,
-                                self.root_component_props.borrow(),
-                            );
-                        },
+                    self.root_component.update(
+                        &mut context,
+                        &mut wrapper_child_node_ids,
+                        component_context_stack,
+                        self.root_component_props.borrow(),
                     );
                 },
             );
-        }
+            context.did_clear_terminal_output
+        };
         set_children_if_changed(
             &mut self.layout_engine,
             self.wrapper_node_id,
@@ -443,6 +516,15 @@ impl<'a> Tree<'a> {
                 },
             );
         }
+        did_clear_terminal_output
+    }
+
+    fn update_and_layout(
+        &mut self,
+        max_width: Option<usize>,
+        terminal: Option<&mut Terminal<'_>>,
+    ) -> (Size<f32>, bool) {
+        let did_clear_terminal_output = self.update(max_width, terminal);
 
         self.layout_engine
             .compute_layout_with_measure(
@@ -466,11 +548,21 @@ impl<'a> Tree<'a> {
             .layout_engine
             .layout(self.wrapper_node_id)
             .expect("we should be able to get the wrapper layout");
-        let width = wrapper_layout.size.width as usize;
-        let height = wrapper_layout.size.height as usize;
-        let at_terminal_edge = terminal_size
-            .0
-            .is_some_and(|(columns, _)| usize::from(columns) == width);
+        (wrapper_layout.size, did_clear_terminal_output)
+    }
+
+    fn render(
+        &mut self,
+        max_width: Option<usize>,
+        mut terminal: Option<&mut Terminal<'_>>,
+    ) -> RenderOutput {
+        let terminal_columns = terminal
+            .as_ref()
+            .and_then(|term| term.size())
+            .map(|(columns, _)| usize::from(columns));
+        let (size, did_clear_terminal_output) =
+            self.update_and_layout(max_width, terminal.as_deref_mut());
+        let (width, height) = (size.width as usize, size.height as usize);
         let mut canvas = match terminal.and_then(Terminal::take_render_buffer) {
             Some(mut canvas) => {
                 canvas.clear_and_resize(width, height);
@@ -478,26 +570,20 @@ impl<'a> Tree<'a> {
             }
             None => Canvas::new(width, height),
         };
-        canvas.set_at_terminal_edge(at_terminal_edge);
+        canvas.set_at_terminal_edge(terminal_columns == Some(width));
         let root_layout = self
             .layout_engine
             .layout(self.root_component.node_id())
             .expect("we should be able to get the root layout");
         let mut drawer = ComponentDrawer {
             node_id: self.root_component.node_id(),
-            node_position: Point {
-                x: root_layout.location.x as _,
-                y: root_layout.location.y as _,
-            },
-            node_size: Size {
-                width: root_layout.size.width as _,
-                height: root_layout.size.height as _,
-            },
+            node_position: root_layout.location.map(|position| position as i64),
+            node_size: root_layout.size.map(|size| size as i64),
             clip_rect: Rect {
                 left: 0,
-                right: wrapper_layout.size.width as _,
+                right: size.width as _,
                 top: 0,
-                bottom: wrapper_layout.size.height as _,
+                bottom: size.height as _,
             },
             context: DrawContext {
                 layout_engine: &self.layout_engine,
@@ -505,10 +591,26 @@ impl<'a> Tree<'a> {
             },
         };
         self.root_component.draw(&mut drawer);
-        canvas
+        RenderOutput {
+            canvas,
+            did_clear_terminal_output,
+        }
+    }
+
+    /// Delivers queued hook work. Returns whether any hook changed.
+    async fn poll_hooks(&mut self) -> bool {
+        poll_fn(|cx| {
+            Poll::Ready(
+                std::pin::pin!(self.root_component.wait())
+                    .poll_unpin(cx)
+                    .is_ready(),
+            )
+        })
+        .await
     }
 
     async fn terminal_render_loop(&mut self, mut term: Terminal<'_>) -> io::Result<()> {
+        let suspensions = self.system_context.open_terminal_suspensions();
         let mut mouse_capture_enabled: Option<bool> = None;
         let mut last_render_size = None;
         loop {
@@ -516,6 +618,8 @@ impl<'a> Tree<'a> {
             if last_render_size.is_some()
                 && (term.resize_pending() || term.size() != last_render_size)
             {
+                // Lay out once the terminal settles rather than for every
+                // intermediate size of a drag.
                 loop {
                     let before = term.size();
                     async_io::Timer::after(std::time::Duration::from_millis(35)).await;
@@ -526,28 +630,29 @@ impl<'a> Tree<'a> {
                 }
             }
             let terminal_size = term.size();
-            let canvas = self.render(terminal_size.map(|(w, _)| w as usize), Some(&mut term));
+            let output = self.render(terminal_size.map(|(w, _)| w as usize), Some(&mut term));
+            // XXX: This must happen before the output queue is drained. Otherwise output queued
+            // in between could be left sitting in the queue without waking the loop.
+            self.system_context.clear_changes();
             term.refresh_size();
             if term.size() != terminal_size {
-                // Keep component state and pending history, but do not emit
+                // Keep component state and queued output, but do not emit
                 // cursor moves or content laid out for an obsolete viewport.
                 continue;
             }
+            let messages = self.system_context.take_output();
             // A no-op frame must not unpark and repark the inline cursor.
             // A concurrent host resize can clamp those moves differently and
-            // leave the next DSR pointing into the caller's saved history.
+            // leave the next cursor query pointing into the caller's history.
             if term.resize_pending()
                 || last_render_size != terminal_size
-                || term.needs_presentation(&canvas)
+                || !messages.is_empty()
+                || output.did_clear_terminal_output
+                || term.needs_presentation(&output.canvas)
             {
-                term.synchronized_update(|term| {
-                    term.begin_frame()?;
-                    term.present(canvas)?;
-                    term.end_frame()?;
-                    Ok(())
-                })?;
+                term.synchronized_update(|term| term.present(output.canvas, &messages))?;
             } else {
-                term.recycle_render_buffer(canvas);
+                term.recycle_render_buffer(output.canvas);
             }
             term.present_input_frame();
             last_render_size = terminal_size;
@@ -564,51 +669,97 @@ impl<'a> Tree<'a> {
             if self.system_context.should_exit() || term.received_ctrl_c() {
                 break;
             }
-            let tasks = self.system_context.take_terminal_tasks();
-            if !tasks.is_empty() {
-                for task in tasks {
-                    term.suspend(task)?;
-                }
-                // Redraw immediately at the external program's final cursor
-                // position, including when there are no new terminal events.
-                continue;
-            }
-            let terminal_woke = if let Either::Right((result, _)) =
-                select(self.root_component.wait().boxed(), term.wait().boxed()).await
-            {
+            while !suspensions.has_pending() {
+                let tree_changed = select(
+                    self.root_component.wait().boxed(),
+                    self.system_context.wait().boxed(),
+                );
+                let Either::Right((result, _)) = select(tree_changed, term.wait().boxed()).await
+                else {
+                    break;
+                };
                 result?;
-                true
-            } else {
-                false
-            };
-            if terminal_woke && !term.received_ctrl_c() {
+                if term.received_ctrl_c() {
+                    break;
+                }
                 // The pump stops at Resize. Dispatch the bounded batch before
                 // that boundary with the callbacks/focus the user last saw,
                 // before refresh_size/render installs a new frame. Post-resize
                 // keys stay in the event stream until that frame is presented.
-                let _ = self.root_component.wait().now_or_never();
+                let changed = self.poll_hooks().await;
+                // A resize to the size already drawn changes nothing.
+                if changed || term.resize_pending() || term.size() != last_render_size {
+                    break;
+                }
+            }
+            if self.system_context.should_exit() || term.received_ctrl_c() {
+                break;
+            }
+            if let Some(request) = suspensions.take() {
+                let complete = request.start(&mut term).await;
+                suspensions.finish();
+                complete();
+                // Hooks see the work's output first, since retrying a failed restore may end the loop.
+                self.poll_hooks().await;
+                term.restore()?;
+                // Hooks need the resize queued during resume, possibly by this retry, before the
+                // first frame.
+                self.poll_hooks().await;
+                if self.system_context.should_exit() {
+                    break;
+                }
+                continue;
+            }
+            // poll input again to prevent a busy component from starving it
+            // XXX: This must use the task's real waker, not `now_or_never`. crossterm's
+            // `EventStream` hands the first waker it sees to a background thread and ignores later
+            // ones until an event arrives, so polling it with a no-op waker can stall input forever.
+            // Input read here is delivered after the next frame, which the
+            // pending changes already require, so it is held for that frame.
+            term.defer_input_to_next_frame(true);
+            let mut wait = term.wait().boxed();
+            let result = poll_fn(|cx| match wait.poll_unpin(cx) {
+                Poll::Ready(result) => Poll::Ready(Some(result)),
+                Poll::Pending => Poll::Ready(None),
+            })
+            .await;
+            drop(wait);
+            term.defer_input_to_next_frame(false);
+            if let Some(result) = result {
+                result?;
             }
             if self.system_context.should_exit() || term.received_ctrl_c() {
                 break;
             }
         }
+
+        // Output may have been queued since the last render pass, e.g. by a future that queued
+        // output and then requested an exit.
+        let messages = self.system_context.take_output();
+        if !messages.is_empty() {
+            // XXX: Output queued while this is printed is dropped. Draining repeatedly would
+            // hang if printing always queues more output.
+            let canvas = term.last_canvas().unwrap_or_else(|| Canvas::new(0, 0));
+            term.synchronized_update(|term| term.present(canvas, &messages))?;
+        }
         Ok(())
     }
 }
 
-pub(crate) fn render<E: ElementExt>(mut e: E, max_width: Option<usize>) -> Canvas {
-    let h = e.helper();
-    let mut tree = Tree::new(e.props_mut(), h);
-    tree.render(max_width, None)
+pub(crate) fn render<E: ElementExt>(element: &mut E, max_width: Option<usize>) -> Canvas {
+    Tree::new(element).render(max_width, None).canvas
+}
+
+pub(crate) fn measure<E: ElementExt>(element: &mut E, max_width: Option<usize>) -> (usize, usize) {
+    let (size, _) = Tree::new(element).update_and_layout(max_width, None);
+    (size.width as usize, size.height as usize)
 }
 
 pub(crate) async fn terminal_render_loop<E>(e: &mut E, term: Terminal<'_>) -> io::Result<()>
 where
     E: ElementExt,
 {
-    let h = e.helper();
-    let mut tree = Tree::new(e.props_mut(), h);
-    tree.terminal_render_loop(term).await
+    Tree::new(e).terminal_render_loop(term).await
 }
 
 pub(crate) struct MockTerminalRenderLoop<'a> {
@@ -647,69 +798,73 @@ where
 }
 
 #[cfg(test)]
+mod suspension_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::prelude::*;
-    use core::future::Future;
+    use core::{future::Future, time::Duration};
     use macro_rules_attribute::apply;
     use smol_macros::test;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
 
-    #[derive(Default, Props)]
-    struct ChangingTextProps {
-        step: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[derive(Props)]
+    struct MouseCaptureSetterProps {
+        #[iocraft(required)]
+        enabled: bool,
+        #[iocraft(required)]
+        renders: Arc<AtomicUsize>,
     }
 
     #[component]
-    fn ChangingText(props: &ChangingTextProps) -> impl Into<AnyElement<'static>> {
-        let step = props.step.load(std::sync::atomic::Ordering::Relaxed);
-        let mut body = MixedTextContent::new(match step {
-            0 => String::new(),
-            1 => "alpha 你🙂 e\u{301}\n\ntrailing  ".to_string(),
-            2 => "replacement words wrap across the available width".to_string(),
-            3 => "\n \n".to_string(),
-            5 => format!("{}TAIL", "line\n".repeat(700)),
-            _ => "short".to_string(),
+    fn MouseCaptureSetter(
+        hooks: Hooks,
+        props: &MouseCaptureSetterProps,
+    ) -> impl Into<AnyElement<'static>> {
+        props.renders.fetch_add(1, Ordering::Relaxed);
+        hooks
+            .use_context::<SystemContext>()
+            .set_mouse_capture(props.enabled);
+        element!(View)
+    }
+
+    #[derive(Props)]
+    struct ConflictingMouseCaptureProps {
+        #[iocraft(required)]
+        renders: Arc<AtomicUsize>,
+    }
+
+    #[component]
+    fn ConflictingMouseCapture(
+        mut hooks: Hooks,
+        props: &ConflictingMouseCaptureProps,
+    ) -> impl Into<AnyElement<'static>> {
+        let system = hooks.use_context::<SystemContext>().clone();
+        hooks.use_future(async move {
+            smol::Timer::after(Duration::from_millis(50)).await;
+            system.exit();
         });
-        body.color = Some(if step == 2 { Color::Red } else { Color::Blue });
-        if step == 2 {
-            body.background_color = Some(Color::DarkGrey);
-            body.hyperlink = Some("https://example.com/replacement".to_string());
-        }
         element! {
-            View(width: 100pct, flex_direction: FlexDirection::Column) {
-                #((step != 4).then(|| element! { Text(content: "HEADER") }))
-                MixedText(contents: vec![body], align: if step == 2 { TextAlign::Right } else { TextAlign::Left })
-                Text(content: "FOOTER")
+            View {
+                MouseCaptureSetter(enabled: true, renders: props.renders.clone())
+                MouseCaptureSetter(enabled: false, renders: props.renders.clone())
             }
         }
     }
 
-    #[test]
-    fn retained_text_matches_fresh_layout_after_content_style_children_and_width_changes() {
-        let step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut app = element! { ChangingText(step: step.clone()) };
-        let helper = app.helper();
-        let mut tree = Tree::new(app.props_mut(), helper);
-        for (value, width) in [
-            (0, 20),
-            (0, 20),
-            (1, 20),
-            (1, 20),
-            (1, 8),
-            (2, 8),
-            (2, 30),
-            (3, 30),
-            (4, 30),
-            (4, 30),
-            (5, 20),
-            (5, 20),
-            (1, 8),
-        ] {
-            step.store(value, std::sync::atomic::Ordering::Relaxed);
-            let actual = tree.render(Some(width), None);
-            let fresh = element! { ChangingText(step: step.clone()) }.render(Some(width));
-            assert!(actual == fresh, "step {value}, width {width}: {}", actual);
-        }
+    #[apply(test!)]
+    async fn test_mouse_capture_changes_during_render_do_not_rerender() {
+        let renders = Arc::new(AtomicUsize::new(0));
+        element!(ConflictingMouseCapture(renders: renders.clone()))
+            .mock_terminal_render_loop(MockTerminalConfig::default())
+            .collect::<Vec<_>>()
+            .await;
+        // Each setter renders once for the initial pass.
+        assert_eq!(renders.load(Ordering::Relaxed), 2);
     }
 
     #[derive(Default, Props)]
@@ -731,7 +886,7 @@ mod tests {
 
     #[component]
     fn MyComponent(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let mut tick = hooks.use_state(|| 0);
 
         hooks.use_future(async move {
@@ -766,6 +921,278 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    #[derive(Default, Props)]
+    struct ConditionalChildProps {
+        show: Arc<AtomicBool>,
+    }
+
+    #[component]
+    fn ConditionalChild(props: &ConditionalChildProps) -> impl Into<AnyElement<'static>> {
+        let show = props.show.load(Ordering::Relaxed);
+        element! {
+            Fragment {
+                #(show.then(|| element!(Text(content: "hi"))))
+            }
+        }
+    }
+
+    #[test]
+    fn test_child_removed_under_transparent_component_is_relaid_out() {
+        let show = Arc::new(AtomicBool::new(true));
+        let mut element = element! {
+            View(flex_direction: FlexDirection::Column) {
+                ConditionalChild(show: show.clone())
+                Text(content: "tail")
+            }
+        };
+        let mut tree = Tree::new(&mut element);
+        assert_eq!(tree.render(None, None).canvas.to_string(), "hi\ntail\n");
+        show.store(false, Ordering::Relaxed);
+        assert_eq!(tree.render(None, None).canvas.to_string(), "tail\n");
+    }
+
+    #[derive(Default, Props)]
+    struct ToggleLayoutProps {
+        step: Arc<AtomicUsize>,
+    }
+
+    struct ToggleLayout {
+        was_transparent: bool,
+    }
+
+    impl Component for ToggleLayout {
+        type Props<'a> = ToggleLayoutProps;
+
+        fn new(_: &Self::Props<'_>) -> Self {
+            Self {
+                was_transparent: false,
+            }
+        }
+
+        fn update(
+            &mut self,
+            props: &mut Self::Props<'_>,
+            _: Hooks,
+            updater: &mut ComponentUpdater,
+        ) {
+            let step = props.step.load(Ordering::Relaxed);
+            let transparent = step == 0;
+            updater.set_transparent_layout(transparent);
+            if !transparent && self.was_transparent {
+                updater.set_layout_style(Style::default());
+            }
+            self.was_transparent = transparent;
+            let content = if step < 2 { "hi" } else { "hi\nbye" };
+            updater.update_children([element!(Text(content: content))], None);
+        }
+    }
+
+    #[test]
+    fn child_grows_after_parent_stops_being_transparent() {
+        let step = Arc::new(AtomicUsize::new(0));
+        let mut element = element! {
+            View(flex_direction: FlexDirection::Column) {
+                ToggleLayout(step: step.clone())
+                Text(content: "tail")
+            }
+        };
+        let mut tree = Tree::new(&mut element);
+        assert_eq!(tree.render(None, None).canvas.to_string(), "hi\ntail\n");
+        step.store(1, Ordering::Relaxed);
+        assert_eq!(tree.render(None, None).canvas.to_string(), "hi\ntail\n");
+        step.store(2, Ordering::Relaxed);
+        assert_eq!(
+            tree.render(None, None).canvas.to_string(),
+            "hi\nbye\ntail\n"
+        );
+    }
+
+    #[derive(Default, Props)]
+    struct DynamicMeasureProps {
+        height: Arc<AtomicUsize>,
+    }
+
+    #[derive(Default)]
+    struct DynamicMeasure {
+        initialized: bool,
+    }
+
+    impl Component for DynamicMeasure {
+        type Props<'a> = DynamicMeasureProps;
+
+        fn new(_: &Self::Props<'_>) -> Self {
+            Self::default()
+        }
+
+        fn update(
+            &mut self,
+            props: &mut Self::Props<'_>,
+            _: Hooks,
+            updater: &mut ComponentUpdater,
+        ) {
+            updater.set_layout_style(Style::default());
+            if !self.initialized {
+                let height = Arc::clone(&props.height);
+                updater.set_measure_func(Box::new(move |_, _, _| taffy::Size {
+                    width: 1.0,
+                    height: height.load(Ordering::Relaxed) as f32,
+                }));
+                self.initialized = true;
+            }
+        }
+    }
+
+    #[test]
+    fn test_reapplying_layout_style_invalidates_measurement() {
+        let height = Arc::new(AtomicUsize::new(1));
+        let mut element = element!(DynamicMeasure(height: height.clone()));
+        let mut tree = Tree::new(&mut element);
+        assert_eq!(tree.render(None, None).canvas.height(), 1);
+        height.store(2, Ordering::Relaxed);
+        assert_eq!(tree.render(None, None).canvas.height(), 2);
+    }
+
+    #[derive(Default, Props)]
+    struct ChangingLayoutProps {
+        frame: Arc<AtomicUsize>,
+    }
+
+    #[component]
+    fn ChangingLayout(props: &ChangingLayoutProps) -> impl Into<AnyElement<'static>> {
+        let frame = props.frame.load(Ordering::Relaxed);
+        let items: &[&str] = match frame {
+            0 | 1 => &["a", "b", "c"],
+            2 => &["c", "b", "a"],
+            3 => &["c", "a"],
+            _ => &["a"],
+        };
+
+        element! {
+            View(width: if frame == 0 { 3 } else { 1 }, flex_wrap: FlexWrap::Wrap) {
+                #(items.iter().map(|item| element!(Text(key: *item, content: *item))))
+            }
+        }
+    }
+
+    #[test]
+    fn test_changed_layout_is_recomputed() {
+        let frame = Arc::new(AtomicUsize::new(0));
+        let mut element = element!(ChangingLayout(frame: frame.clone()));
+        let mut tree = Tree::new(&mut element);
+        let canvases: Vec<_> = (0..5)
+            .map(|i| {
+                frame.store(i, Ordering::Relaxed);
+                tree.render(None, None).canvas.to_string()
+            })
+            .collect();
+        assert_eq!(
+            canvases,
+            ["abc\n", "a\nb\nc\n", "c\nb\na\n", "c\na\n", "a\n"]
+        );
+    }
+
+    #[component]
+    fn TextInFunctionComponent() -> impl Into<AnyElement<'static>> {
+        element!(Text(content: "hello world", wrap: TextWrap::Wrap))
+    }
+
+    fn assert_unchanged_update_does_not_invalidate_layout(mut element: impl ElementExt) {
+        let mut tree = Tree::new(&mut element);
+        tree.render(Some(20), None);
+        tree.update(Some(20), None);
+        assert!(!tree.layout_engine.dirty(tree.wrapper_node_id).unwrap());
+    }
+
+    #[test]
+    fn test_unchanged_update_of_views_does_not_invalidate_layout() {
+        assert_unchanged_update_does_not_invalidate_layout(element! {
+            View(width: 10, flex_direction: FlexDirection::Column) {
+                View(border_style: BorderStyle::Round) {
+                    Text(content: "hello world", wrap: TextWrap::Wrap)
+                    View(flex_grow: 1.0)
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn test_unchanged_update_of_text_inputs_does_not_invalidate_layout() {
+        for auto_grow in [false, true] {
+            let mut element = element! {
+                View(width: 10, height: 2) {
+                    TextInput(value: "hello", multiline: true, auto_grow: auto_grow)
+                }
+            };
+            let mut tree = Tree::new(&mut element);
+            // The first draw supplies the width used to wrap the input.
+            tree.render(Some(20), None);
+            tree.render(Some(20), None);
+            tree.update(Some(20), None);
+            assert!(!tree.layout_engine.dirty(tree.wrapper_node_id).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_unchanged_update_of_transparent_layouts_does_not_invalidate_layout() {
+        assert_unchanged_update_does_not_invalidate_layout(element! {
+            View(width: 10, flex_direction: FlexDirection::Column) {
+                View {
+                    TextInFunctionComponent
+                    View(flex_grow: 1.0)
+                }
+                Fragment {
+                    Text(content: "in a fragment")
+                }
+            }
+        });
+    }
+
+    fn computed_layout_engine() -> (LayoutEngine, NodeId, NodeId) {
+        let mut layout_engine = LayoutEngine::new();
+        let child = layout_engine.new_leaf(Style::default()).unwrap();
+        let parent = layout_engine
+            .new_with_children(Style::default(), &[child])
+            .unwrap();
+        layout_engine
+            .compute_layout(
+                parent,
+                taffy::Size {
+                    width: AvailableSpace::MaxContent,
+                    height: AvailableSpace::MaxContent,
+                },
+            )
+            .unwrap();
+        (layout_engine, parent, child)
+    }
+
+    #[test]
+    fn test_set_style_if_changed() {
+        let (mut layout_engine, parent, child) = computed_layout_engine();
+        set_style_if_changed(&mut layout_engine, child, Style::default());
+        assert!(!layout_engine.dirty(child).unwrap());
+        assert!(!layout_engine.dirty(parent).unwrap());
+
+        let style = Style {
+            display: Display::None,
+            ..Default::default()
+        };
+        set_style_if_changed(&mut layout_engine, child, style.clone());
+        assert!(layout_engine.dirty(child).unwrap());
+        assert_eq!(*layout_engine.style(child).unwrap(), style);
+    }
+
+    #[test]
+    fn test_set_children_if_changed() {
+        let (mut layout_engine, parent, child) = computed_layout_engine();
+        set_children_if_changed(&mut layout_engine, parent, &[child]);
+        assert!(!layout_engine.dirty(parent).unwrap());
+
+        let other = layout_engine.new_leaf(Style::default()).unwrap();
+        set_children_if_changed(&mut layout_engine, parent, &[child, other]);
+        assert!(layout_engine.dirty(parent).unwrap());
+        assert_eq!(layout_engine.children(parent).unwrap(), [child, other]);
+    }
+
     async fn await_send_future<F: Future<Output = io::Result<()>> + Send>(f: F) {
         f.await.unwrap();
     }
@@ -790,32 +1217,39 @@ mod tests {
     }
 
     #[component]
-    fn HandoffComponent(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
-        let mut count = hooks.use_state(|| 0);
-        hooks.use_terminal_events(move |_| count += 1);
-        if count == 0 {
-            system.suspend(move || count.set(1));
-        } else if count == 2 {
+    fn AlwaysDirty(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let system = hooks.use_context::<SystemContext>();
+        let mut renders = hooks.use_state(|| 0_i32);
+        let mut saw_key = hooks.use_state(|| false);
+        hooks.use_terminal_events(move |event| {
+            if matches!(event, TerminalEvent::Key(_)) {
+                saw_key.set(true);
+            }
+        });
+        renders += 1;
+        if saw_key.get() || renders.get() > 10 {
             system.exit();
         }
-        element!(Text(content: count.to_string()))
+        element!(Text(content: if saw_key.get() { "key" } else { "idle" }))
     }
 
     #[apply(test!)]
-    async fn test_terminal_handoff_preserves_hooks_and_event_subscriptions() {
-        let events = futures::stream::iter([crate::TerminalEvent::Key(crate::KeyEvent::new(
-            crate::KeyEventKind::Press,
-            crate::KeyCode::Char('x'),
+    async fn test_terminal_input_is_polled_while_root_stays_dirty() {
+        let events = futures::stream::iter([TerminalEvent::Key(KeyEvent::new(
+            KeyEventKind::Press,
+            KeyCode::Char('x'),
         ))]);
-        let canvases: Vec<_> = mock_terminal_render_loop(
-            &mut element!(HandoffComponent),
-            MockTerminalConfig::with_events(events),
-        )
-        .collect()
-        .await;
-        let actual: Vec<_> = canvases.iter().map(|canvas| canvas.to_string()).collect();
-        assert_eq!(actual, ["0\n", "1\n", "2\n"]);
+        let mut app = element!(AlwaysDirty);
+        let frames: Vec<_> =
+            mock_terminal_render_loop(&mut app, MockTerminalConfig::with_events(events))
+                .collect()
+                .await;
+        let last = frames.last().expect("the render loop produced a frame");
+        assert_eq!(
+            last.to_string().trim(),
+            "key",
+            "terminal input was never polled while the root stayed dirty"
+        );
     }
 
     #[component]
@@ -857,7 +1291,7 @@ mod tests {
 
     #[component]
     fn AsyncTickerContainer(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let child_ticks = hooks.use_state(|| 0);
         let mut tick = hooks.use_state(|| 0);
 
@@ -932,5 +1366,217 @@ mod tests {
         }
         .render(Some(10));
         assert_eq!(canvas.get_text(0, 1, 10, 1), "│short   │");
+    }
+
+    #[test]
+    fn test_tall_content_draws_through_nested_translated_clips() {
+        let canvas = element! {
+            View(width: 2, height: 4, overflow: Overflow::Hidden) {
+                View(position: Position::Absolute, top: -40000, width: 2, height: 80004) {
+                    View(position: Position::Absolute, top: -40000, width: 2, height: 80002, overflow: Overflow::Hidden) {
+                        Text(content: format!("{}a\nb\nc\nd", "\n".repeat(80000)))
+                        View(position: Position::Absolute, left: 1, top: 80001, width: 1, height: 1) {
+                            Text(content: "x")
+                        }
+                    }
+                }
+            }
+        }
+        .render(None);
+        assert_eq!(canvas.to_string(), "a\nbx\n\n\n");
+    }
+
+    #[test]
+    fn test_large_horizontal_overflow_clip_keeps_visible_text() {
+        let canvas = element! {
+            View(width: 40000, height: 1, overflow: Overflow::Hidden) {
+                Text(content: "visible")
+            }
+        }
+        .render(None);
+        assert_eq!(canvas.get_text(0, 0, 7, 1), "visible");
+    }
+
+    #[test]
+    fn test_large_vertical_overflow_clip_keeps_visible_text() {
+        let canvas = element! {
+            View(width: 1, height: 40000, overflow: Overflow::Hidden) {
+                Text(content: "v")
+            }
+        }
+        .render(None);
+        assert_eq!(canvas.get_text(0, 0, 1, 1), "v");
+    }
+
+    #[test]
+    fn visible_rect_is_local_and_respects_canvas_and_ancestor_clips() {
+        use std::sync::Mutex;
+
+        #[derive(Default, Props)]
+        struct ProbeProps {
+            rects: Arc<Mutex<Vec<Rect<isize>>>>,
+            left: i32,
+            top: i32,
+            width: i32,
+            height: i32,
+        }
+
+        #[component]
+        fn Probe(mut hooks: Hooks, props: &ProbeProps) -> impl Into<AnyElement<'static>> {
+            struct Capture(Arc<Mutex<Vec<Rect<isize>>>>);
+            impl Hook for Capture {
+                fn pre_component_draw(&mut self, drawer: &mut ComponentDrawer) {
+                    self.0.lock().unwrap().push(drawer.visible_rect());
+                }
+            }
+
+            hooks.use_hook(|| Capture(Arc::clone(&props.rects)));
+            element!(View(
+                position: Position::Absolute,
+                left: props.left,
+                top: props.top,
+                width: props.width,
+                height: props.height,
+            ))
+        }
+
+        let rects = Arc::new(Mutex::new(Vec::new()));
+        let capture = || Arc::clone(&rects);
+        element! {
+            View(width: 12, height: 10) {
+                Probe(rects: capture(), left: 10, top: 7, width: 5, height: 5)
+                View(position: Position::Absolute, left: 3, top: 2, width: 6, height: 4, overflow: Overflow::Hidden) {
+                    Probe(rects: capture(), left: -2, top: -3, width: 10, height: 8)
+                    Probe(rects: capture(), left: 6, width: 4, height: 4)
+                    Probe(rects: capture(), top: 8, width: 4, height: 4)
+                    Probe(rects: capture(), width: 0, height: 4)
+                    Probe(rects: capture(), width: 4, height: 0)
+                }
+                View(position: Position::Absolute, left: -40000, top: -40000, width: 80010, height: 80010) {
+                    Probe(rects: capture(), left: -40000, top: -40000, width: 80004, height: 80005)
+                }
+            }
+        }
+        .render(None);
+        let edges: Vec<_> = rects
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|rect| (rect.left, rect.top, rect.right, rect.bottom))
+            .collect();
+        assert_eq!(
+            edges,
+            [
+                (0, 0, 2, 3),
+                (2, 3, 8, 7),
+                (0, 0, 0, 0),
+                (0, 0, 0, 0),
+                (0, 0, 0, 0),
+                (0, 0, 0, 0),
+                (80000, 80000, 80004, 80005),
+            ]
+        );
+    }
+
+    #[derive(Default, Props)]
+    struct ChangingTextProps {
+        step: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[component]
+    fn ChangingText(props: &ChangingTextProps) -> impl Into<AnyElement<'static>> {
+        let step = props.step.load(std::sync::atomic::Ordering::Relaxed);
+        let mut body = MixedTextContent::new(match step {
+            0 => String::new(),
+            1 => "alpha 你🙂 e\u{301}\n\ntrailing  ".to_string(),
+            2 => "replacement words wrap across the available width".to_string(),
+            3 => "\n \n".to_string(),
+            5 => format!("{}TAIL", "line\n".repeat(700)),
+            _ => "short".to_string(),
+        });
+        body.color = Some(if step == 2 { Color::Red } else { Color::Blue });
+        if step == 2 {
+            body.background_color = Some(Color::DarkGrey);
+            body.hyperlink = Some("https://example.com/replacement".to_string());
+        }
+        element! {
+            View(width: 100pct, flex_direction: FlexDirection::Column) {
+                #((step != 4).then(|| element! { Text(content: "HEADER") }))
+                MixedText(contents: vec![body], align: if step == 2 { TextAlign::Right } else { TextAlign::Left })
+                Text(content: "FOOTER")
+            }
+        }
+    }
+
+    #[test]
+    fn retained_text_matches_fresh_layout_after_content_style_children_and_width_changes() {
+        let step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut app = element! { ChangingText(step: step.clone()) };
+        let mut tree = Tree::new(&mut app);
+        for (value, width) in [
+            (0, 20),
+            (0, 20),
+            (1, 20),
+            (1, 20),
+            (1, 8),
+            (2, 8),
+            (2, 30),
+            (3, 30),
+            (4, 30),
+            (4, 30),
+            (5, 20),
+            (5, 20),
+            (1, 8),
+        ] {
+            step.store(value, std::sync::atomic::Ordering::Relaxed);
+            let actual = tree.render(Some(width), None).canvas;
+            let fresh = element! { ChangingText(step: step.clone()) }.render(Some(width));
+            assert!(actual == fresh, "step {value}, width {width}: {}", actual);
+        }
+    }
+
+    #[component]
+    fn HandoffComponent(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let system = hooks.use_context::<SystemContext>();
+        let handoff = system.clone();
+        let mut count = hooks.use_state(|| 0);
+        hooks.use_terminal_events(move |event| {
+            if matches!(event, TerminalEvent::Key(_)) {
+                count += 1;
+            }
+        });
+        hooks.use_future(async move {
+            handoff.suspend(async move { count.set(1) }).await.unwrap();
+        });
+        if count == 2 {
+            system.exit();
+        }
+        element!(Text(content: count.to_string()))
+    }
+
+    #[apply(test!)]
+    async fn test_terminal_handoff_preserves_hooks_and_event_subscriptions() {
+        let (events, receiver) = futures::channel::mpsc::unbounded();
+        let mut app = element!(HandoffComponent);
+        let frames = mock_terminal_render_loop(&mut app, MockTerminalConfig::with_events(receiver));
+        futures::pin_mut!(frames);
+        let mut seen: Vec<String> = Vec::new();
+        while let Some(canvas) = frames.next().await {
+            let text = canvas.to_string();
+            if text == "1\n" && !seen.contains(&text) {
+                // State written during the handoff survives it, and the
+                // event subscription made before it still receives input.
+                events
+                    .unbounded_send(TerminalEvent::Key(KeyEvent::new(
+                        KeyEventKind::Press,
+                        KeyCode::Char('x'),
+                    )))
+                    .unwrap();
+            }
+            if seen.last() != Some(&text) {
+                seen.push(text);
+            }
+        }
+        assert_eq!(seen, ["0\n", "1\n", "2\n"]);
     }
 }

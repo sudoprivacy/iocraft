@@ -103,6 +103,13 @@ impl InputFrameState {
         }
     }
 
+    /// Marks input read while the next frame was already being prepared. It
+    /// waits for that frame, like input which crossed a geometry change.
+    pub fn defer(mut observation: InputObservation) -> InputObservation {
+        observation.deferred = true;
+        observation
+    }
+
     /// Wait for one presentation, not for an obsolete size to return. The
     /// callback then checks the actual geometry and focus continuity, so rapid
     /// reflow cannot stall input behind a size which was never presented.

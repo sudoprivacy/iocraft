@@ -20,7 +20,7 @@ fn Fixture(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut expanded = hooks.use_state(|| false);
     let mut value = hooks.use_state(String::new);
     let mut done = hooks.use_state(|| false);
-    let mut system = hooks.use_context_mut::<SystemContext>();
+    let system = hooks.use_context::<SystemContext>();
     hooks.use_terminal_events(move |event| {
         if let TerminalEvent::Key(KeyEvent {
             code,

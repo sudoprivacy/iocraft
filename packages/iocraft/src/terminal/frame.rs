@@ -1,38 +1,22 @@
-//! Presentation state shared by the tree and every history-output hook.
+//! Presentation state for one render loop: the live frame last written and a
+//! spare render buffer.
 //!
-//! This is not a transcript cache. Only the last live frame and the current
-//! batch of output are retained. Backend cursor geometry remains in TerminalImpl.
+//! This is not a transcript cache. Only the last live frame is retained, so
+//! the next one can be diffed against it. Cursor geometry and passthrough
+//! bookkeeping belong to the backend.
 
-use super::TerminalImpl;
-use crate::{canvas::Canvas, element::Output};
-use crossterm::{cursor, QueueableCommand};
+use crate::{
+    backend::{Passthrough, TerminalBackend},
+    canvas::Canvas,
+};
 use std::io;
-
-pub(crate) enum HistoryMessage {
-    Stdout(String),
-    StdoutNoNewline(String),
-    Stderr(String),
-    StderrNoNewline(String),
-}
-
-impl HistoryMessage {
-    fn into_parts(self) -> (Output, String, bool) {
-        match self {
-            Self::Stdout(text) => (Output::Stdout, text, true),
-            Self::StdoutNoNewline(text) => (Output::Stdout, text, false),
-            Self::Stderr(text) => (Output::Stderr, text, true),
-            Self::StderrNoNewline(text) => (Output::Stderr, text, false),
-        }
-    }
-}
 
 #[derive(Default)]
 pub(super) struct PresentationState {
     previous: Option<Canvas>,
     recycled: Option<Canvas>,
-    pending: Vec<HistoryMessage>,
-    // This belongs to the terminal, not to the hook which last printed text.
-    appended_newline: Option<u16>,
+    /// The backend was asked to clear since the last canvas was written.
+    cleared: bool,
 }
 
 impl PresentationState {
@@ -49,53 +33,54 @@ impl PresentationState {
         });
     }
 
-    pub(super) fn has_pending_history(&self) -> bool {
-        !self.pending.is_empty()
+    pub(super) fn previous(&self) -> Option<&Canvas> {
+        self.previous.as_ref()
     }
 
     pub(super) fn needs_presentation(&self, canvas: &Canvas) -> bool {
-        self.has_pending_history() || self.previous.as_ref() != Some(canvas)
+        self.previous.as_ref() != Some(canvas)
     }
 
     #[inline]
-    fn discard_render_buffers(&mut self) {
+    pub(super) fn invalidate(&mut self) {
         self.previous = None;
         self.recycled = None;
     }
 
-    pub(super) fn invalidate(&mut self) {
-        self.discard_render_buffers();
-        self.appended_newline = None;
-    }
-
-    pub(super) fn enqueue(&mut self, messages: impl IntoIterator<Item = HistoryMessage>) {
-        self.pending.extend(messages);
-    }
-
-    pub(super) fn begin_frame(&mut self, backend: &mut dyn TerminalImpl) -> io::Result<()> {
-        if backend.begin_frame(self.previous.as_ref())? {
-            self.discard_render_buffers();
+    pub(super) fn begin_frame(&mut self, backend: &mut dyn TerminalBackend) -> io::Result<()> {
+        if backend.reanchor_canvas(self.previous.as_ref())? {
+            self.invalidate();
         }
         Ok(())
     }
 
-    pub(super) fn clear(&mut self, backend: &mut dyn TerminalImpl) -> io::Result<()> {
-        if self.previous.is_some() {
+    /// Clears the canvas at most once between writes: a backend's inline
+    /// cursor bookkeeping assumes its canvas is still on screen.
+    pub(super) fn clear(&mut self, backend: &mut dyn TerminalBackend) -> io::Result<()> {
+        if !self.cleared {
             backend.clear_canvas()?;
+            self.cleared = true;
         }
-        self.discard_render_buffers();
+        self.invalidate();
         Ok(())
     }
 
+    /// Writes passthrough output above the live frame, then the frame itself.
     pub(super) fn present(
         &mut self,
-        backend: &mut dyn TerminalImpl,
-        output: Output,
+        backend: &mut dyn TerminalBackend,
+        messages: &[Passthrough<'_>],
         canvas: Canvas,
     ) -> io::Result<()> {
-        self.commit_history(backend, output)?;
+        if !messages.is_empty() {
+            self.clear(backend)?;
+            // Output is written best effort: a failed message must not stop
+            // the frame that follows it.
+            let _ = backend.print_above(messages);
+        }
         if self.needs_presentation(&canvas) {
             backend.write_canvas(self.previous.as_ref(), &canvas)?;
+            self.cleared = false;
         }
         // Do not acknowledge a failed write by advancing the diff baseline.
         if let Some(previous) = self.previous.replace(canvas) {
@@ -103,186 +88,26 @@ impl PresentationState {
         }
         Ok(())
     }
-
-    fn commit_history(&mut self, backend: &mut dyn TerminalImpl, output: Output) -> io::Result<()> {
-        if self.pending.is_empty() {
-            return Ok(());
-        }
-        self.clear(backend)?;
-        let mut unfinished = self.appended_newline.is_some();
-        if let Some(column) = self.appended_newline.take() {
-            backend
-                .dest()
-                .queue(cursor::MoveUp(1))?
-                .queue(cursor::MoveToColumn(column))?;
-        }
-        let newline = if backend.is_raw_mode_enabled() {
-            "\r\n"
-        } else {
-            "\n"
-        };
-        // Erase/cursor commands are staged on the render stream. Keep complete
-        // history on that stream in the same batch as the replacement live
-        // frame; only a stream switch or a cursor query requires a barrier.
-        let mut last_stream = Some(output);
-        let mut trailing_newlines = 0usize;
-        for message in self.pending.drain(..) {
-            let (stream, text, append_newline) = message.into_parts();
-            if let Some(previous) = last_stream.filter(|previous| *previous != stream) {
-                flush_history_stream(backend, output, previous)?;
-            }
-            let content_len = text.trim_end_matches(['\r', '\n']).len();
-            let newlines = text[content_len..]
-                .bytes()
-                .filter(|&byte| byte == b'\n')
-                .count();
-            if content_len == 0 {
-                trailing_newlines = trailing_newlines.saturating_add(newlines);
-            } else {
-                trailing_newlines = newlines;
-            }
-            let writer = history_stream(backend, output, stream);
-            writer.write_all(text.as_bytes())?;
-            if append_newline {
-                writer.write_all(newline.as_bytes())?;
-                trailing_newlines = trailing_newlines.saturating_add(1);
-                unfinished = false;
-            } else if !text.is_empty() {
-                unfinished = !text.ends_with('\n');
-            }
-            last_stream = Some(stream);
-        }
-        if let Some(stream) = last_stream.filter(|stream| *stream != output || unfinished) {
-            flush_history_stream(backend, output, stream)?;
-        }
-        if unfinished {
-            self.appended_newline = backend.cursor_column().ok();
-            // If the position query is unsupported, finish the line rather
-            // than painting the live frame over unfinished history.
-            backend.dest().write_all(newline.as_bytes())?;
-            trailing_newlines = trailing_newlines.saturating_add(1);
-        }
-        backend.set_history_blank_anchor(trailing_newlines >= 2);
-        Ok(())
-    }
-}
-
-fn flush_history_stream(
-    backend: &mut dyn TerminalImpl,
-    output: Output,
-    stream: Output,
-) -> io::Result<()> {
-    if output == stream {
-        backend.flush_dest()
-    } else {
-        backend.alt().flush()
-    }
-}
-
-fn history_stream(
-    backend: &mut dyn TerminalImpl,
-    output: Output,
-    stream: Output,
-) -> &mut dyn io::Write {
-    if output == stream {
-        backend.dest()
-    } else {
-        backend.alt()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal::TerminalEvent;
+    use crate::{element::Output, terminal::TerminalEvent};
     use futures::stream::{self, BoxStream, StreamExt};
-    use std::{
-        io::Write,
-        mem,
-        sync::{Arc, Mutex},
-    };
+    use std::mem;
 
-    struct BufferedWriter {
-        bytes: Vec<u8>,
-        wire: Arc<Mutex<Vec<u8>>>,
-        fail: bool,
-    }
-
-    impl Write for BufferedWriter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if self.fail {
-                return Err(io::Error::other("injected write failure"));
-            }
-            self.bytes.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            if self.fail {
-                return Err(io::Error::other("injected flush failure"));
-            }
-            self.wire.lock().unwrap().append(&mut self.bytes);
-            Ok(())
-        }
-    }
-
+    #[derive(Default)]
     struct Backend {
-        dest: BufferedWriter,
-        alt: BufferedWriter,
         clears: usize,
         paints: Vec<bool>,
+        printed: Vec<String>,
         invalidate: bool,
         fail_paint: bool,
-        column: Option<u16>,
     }
 
-    impl Backend {
-        fn new() -> Self {
-            let wire = Arc::new(Mutex::new(Vec::new()));
-            Self {
-                dest: BufferedWriter {
-                    bytes: Vec::new(),
-                    wire: wire.clone(),
-                    fail: false,
-                },
-                alt: BufferedWriter {
-                    bytes: Vec::new(),
-                    wire,
-                    fail: false,
-                },
-                clears: 0,
-                paints: Vec::new(),
-                invalidate: false,
-                fail_paint: false,
-                column: Some(7),
-            }
-        }
-
-        fn take_wire(&mut self) -> String {
-            self.dest.flush().unwrap();
-            self.alt.flush().unwrap();
-            String::from_utf8(mem::take(&mut *self.dest.wire.lock().unwrap())).unwrap()
-        }
-    }
-
-    impl Write for Backend {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.dest.write(bytes)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            self.dest.flush()
-        }
-    }
-
-    impl TerminalImpl for Backend {
-        fn is_raw_mode_enabled(&self) -> bool {
-            true
-        }
-        fn cursor_column(&mut self) -> io::Result<u16> {
-            self.column
-                .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no cursor query"))
-        }
-        fn begin_frame(&mut self, _previous: Option<&Canvas>) -> io::Result<bool> {
+    impl TerminalBackend for Backend {
+        fn reanchor_canvas(&mut self, _previous: Option<&Canvas>) -> io::Result<bool> {
             Ok(mem::take(&mut self.invalidate))
         }
         fn clear_canvas(&mut self) -> io::Result<()> {
@@ -296,25 +121,30 @@ mod tests {
             self.paints.push(previous.is_some());
             Ok(())
         }
+        fn print_above(&mut self, messages: &[Passthrough<'_>]) -> io::Result<()> {
+            self.printed
+                .extend(messages.iter().map(|message| message.content.to_string()));
+            Err(io::Error::other("injected output failure"))
+        }
         fn event_stream(&mut self) -> io::Result<BoxStream<'static, io::Result<TerminalEvent>>> {
             Ok(stream::pending().boxed())
         }
-        fn dest(&mut self) -> &mut dyn Write {
-            &mut self.dest
-        }
-        fn alt(&mut self) -> &mut dyn Write {
-            &mut self.alt
+    }
+
+    fn message(content: &str) -> Passthrough<'static> {
+        Passthrough {
+            stream: Output::Stdout,
+            content: content.to_string().into(),
+            newline: true,
         }
     }
 
     #[test]
     fn one_owner_invalidates_clear_and_resize_and_preserves_unchanged_frames() {
         let mut state = PresentationState::default();
-        let mut backend = Backend::new();
+        let mut backend = Backend::default();
         for _ in 0..2 {
-            state
-                .present(&mut backend, Output::Stdout, Canvas::new(8, 1))
-                .unwrap();
+            state.present(&mut backend, &[], Canvas::new(8, 1)).unwrap();
         }
         assert_eq!(backend.paints, [false], "unchanged frames do not paint");
         assert!(state.recycled.is_some());
@@ -324,126 +154,55 @@ mod tests {
             "clear releases spare rows"
         );
         state.clear(&mut backend).unwrap();
-        assert_eq!(backend.clears, 1);
-        state
-            .present(&mut backend, Output::Stdout, Canvas::new(8, 1))
-            .unwrap();
+        assert_eq!(backend.clears, 1, "a second clear has nothing to erase");
+        state.present(&mut backend, &[], Canvas::new(8, 1)).unwrap();
         backend.invalidate = true;
         state.begin_frame(&mut backend).unwrap();
-        state
-            .present(&mut backend, Output::Stdout, Canvas::new(8, 1))
-            .unwrap();
-        state
-            .present(&mut backend, Output::Stdout, Canvas::new(8, 2))
-            .unwrap();
+        state.present(&mut backend, &[], Canvas::new(8, 1)).unwrap();
+        state.present(&mut backend, &[], Canvas::new(8, 2)).unwrap();
         assert_eq!(backend.paints, [false, false, false, true]);
     }
 
     #[test]
-    fn history_batches_share_one_clear_and_keep_buffered_stream_order() {
-        for output in [Output::Stdout, Output::Stderr] {
-            let mut state = PresentationState::default();
-            let mut backend = Backend::new();
-            state
-                .present(&mut backend, output, Canvas::new(8, 1))
-                .unwrap();
-            state.enqueue([HistoryMessage::StdoutNoNewline("one".into())]);
-            state.enqueue([
-                HistoryMessage::StderrNoNewline("two".into()),
-                HistoryMessage::Stdout("three".into()),
-            ]);
-            state
-                .present(&mut backend, output, Canvas::new(8, 1))
-                .unwrap();
-            assert_eq!(backend.take_wire(), "onetwothree\r\n");
-            assert_eq!(backend.clears, 1);
-            assert_eq!(
-                backend.paints,
-                [false, false],
-                "history invalidates the diff baseline"
-            );
-        }
-    }
-
-    #[test]
-    fn partial_history_continues_across_batches_and_empty_messages() {
+    fn output_shares_one_clear_and_a_failed_message_does_not_stop_the_frame() {
         let mut state = PresentationState::default();
-        let mut backend = Backend::new();
-        state.enqueue([HistoryMessage::StdoutNoNewline("partial".into())]);
+        let mut backend = Backend::default();
+        state.present(&mut backend, &[], Canvas::new(8, 1)).unwrap();
         state
-            .present(&mut backend, Output::Stdout, Canvas::new(8, 1))
+            .present(
+                &mut backend,
+                &[message("one"), message("two")],
+                Canvas::new(8, 1),
+            )
             .unwrap();
-        assert_eq!(backend.take_wire(), "partial\r\n");
-        state.enqueue([HistoryMessage::StderrNoNewline(String::new())]);
-        state
-            .present(&mut backend, Output::Stdout, Canvas::new(8, 1))
-            .unwrap();
-        assert_eq!(backend.take_wire(), "\x1b[1A\x1b[8G\r\n");
-        state.enqueue([HistoryMessage::Stderr("-continued".into())]);
-        state
-            .present(&mut backend, Output::Stdout, Canvas::new(8, 1))
-            .unwrap();
-        assert_eq!(backend.take_wire(), "\x1b[1A\x1b[8G-continued\r\n");
-        assert!(state.appended_newline.is_none());
+        assert_eq!(backend.printed, ["one", "two"]);
+        assert_eq!(backend.clears, 1);
+        assert_eq!(
+            backend.paints,
+            [false, false],
+            "output invalidates the diff baseline"
+        );
     }
 
     #[test]
-    fn missing_cursor_query_still_separates_history_from_live_frame() {
+    fn failed_paint_does_not_advance_the_frame() {
         let mut state = PresentationState::default();
-        let mut backend = Backend::new();
-        backend.column = None;
-        state.enqueue([HistoryMessage::StdoutNoNewline("partial".into())]);
-        state
-            .present(&mut backend, Output::Stdout, Canvas::new(8, 1))
-            .unwrap();
-        assert_eq!(backend.take_wire(), "partial\r\n");
-        assert!(state.appended_newline.is_none());
-    }
-
-    #[test]
-    fn failed_output_or_paint_does_not_advance_the_frame() {
-        for history in [false, true] {
-            let mut state = PresentationState::default();
-            let mut backend = Backend::new();
-            if history {
-                state.enqueue([HistoryMessage::Stderr("not committed".into())]);
-                backend.alt.fail = true;
-            } else {
-                backend.fail_paint = true;
-            }
-            assert!(state
-                .present(&mut backend, Output::Stdout, Canvas::new(8, 1))
-                .is_err());
-            assert!(state.previous.is_none());
-            assert!(backend.paints.is_empty());
-        }
-    }
-
-    #[test]
-    fn failed_flush_stops_before_committing_history() {
-        let mut state = PresentationState::default();
-        let mut backend = Backend::new();
-        state.enqueue([HistoryMessage::Stderr("not committed".into())]);
-        backend.dest.fail = true;
-        assert!(state
-            .present(&mut backend, Output::Stdout, Canvas::new(8, 1))
-            .is_err());
+        let mut backend = Backend {
+            fail_paint: true,
+            ..Default::default()
+        };
+        assert!(state.present(&mut backend, &[], Canvas::new(8, 1)).is_err());
         assert!(state.previous.is_none());
-        assert!(backend.alt.bytes.is_empty());
         assert!(backend.paints.is_empty());
     }
 
     #[test]
     fn failed_repaint_retains_the_last_successful_baseline() {
         let mut state = PresentationState::default();
-        let mut backend = Backend::new();
-        state
-            .present(&mut backend, Output::Stdout, Canvas::new(8, 1))
-            .unwrap();
+        let mut backend = Backend::default();
+        state.present(&mut backend, &[], Canvas::new(8, 1)).unwrap();
         backend.fail_paint = true;
-        assert!(state
-            .present(&mut backend, Output::Stdout, Canvas::new(8, 2))
-            .is_err());
+        assert!(state.present(&mut backend, &[], Canvas::new(8, 2)).is_err());
         assert_eq!(state.previous.as_ref().unwrap().height(), 1);
     }
 }
