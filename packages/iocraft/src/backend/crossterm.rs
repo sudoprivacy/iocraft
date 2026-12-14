@@ -823,7 +823,10 @@ impl TerminalBackend for CrosstermBackend<'_> {
 
     fn suspend(&mut self) -> io::Result<()> {
         self.resume_step = ResumeStep::HideCursor;
-        self.discard_input_before_reopen |= self.raw_mode_enabled;
+        // Windows console records stay readable outside raw mode, and polling reads the console
+        // itself, so any drain there also discards keys typed during or just before the handoff.
+        // Input crossterm read ahead is delivered after the handoff instead.
+        self.discard_input_before_reopen |= self.raw_mode_enabled && !cfg!(windows);
         self.refresh_size();
         // The canvas is drawn again on resume, so leaving it would duplicate it in the scrollback.
         let cleared = self
