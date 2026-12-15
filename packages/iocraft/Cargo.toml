@@ -16,7 +16,7 @@ serde = ["dep:serde", "bitflags/serde"]
 
 [dependencies]
 async-io = "2"
-crossterm = { git = "https://github.com/sudoprivacy/crossterm.git", rev = "a904db39c5794206d89a9ff21fe9eb25712da4d6", features = ["event-stream", "bracketed-paste"], optional = true }
+crossterm = { git = "https://github.com/sudoprivacy/crossterm.git", rev = "231cdac7798998fa3a6406c9a119de990a24fc27", features = ["event-stream", "bracketed-paste"], optional = true }
 futures = "0.3.30"
 taffy = { version = "0.5.2", default-features = false, features = ["std", "flexbox", "taffy_tree"] }
 iocraft-macros = { version = "0.2.8", path = "../iocraft-macros" }
